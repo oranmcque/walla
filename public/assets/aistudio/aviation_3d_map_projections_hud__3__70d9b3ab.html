@@ -1,0 +1,1134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Aviation 3D Map Projections HUD</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+
+    <!-- Three.js & OrbitControls -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+
+    <!-- d3 v7 (includes d3-array / d3.Adder & d3-geo) & topojson-client for real coastlines/continents -->
+    <script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/topojson-client@3/dist/topojson-client.min.js"></script>
+
+    <!-- arc.js (springmeyer/arc.js) for true Great Circle airport-to-airport arcs -->
+    <script src="https://cdn.jsdelivr.net/npm/arc@0.1.4/arc.js"></script>
+
+    <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background: #070a10;
+            color: #e2e8f0;
+            font-family: 'IBM Plex Mono', monospace;
+        }
+        .font-display { font-family: 'Barlow Condensed', sans-serif; }
+        .hud-panel {
+            background: rgba(10, 14, 22, 0.84);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(34, 211, 238, 0.28);
+            box-shadow: 0 8px 30px rgba(0, 0, 0, 0.55);
+        }
+        input[type="range"] {
+            accent-color: #22d3ee;
+        }
+        ::-webkit-scrollbar { width: 5px; }
+        ::-webkit-scrollbar-thumb { background: rgba(34, 211, 238, 0.35); border-radius: 4px; }
+    </style>
+</head>
+<body class="relative select-none">
+
+    <!-- Fullscreen 3D Canvas Container -->
+    <div id="canvas-container" class="w-full h-full"></div>
+
+    <!-- Top Navigation Bar -->
+    <header class="fixed top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+        <div class="hud-panel rounded-lg px-3 py-2 pointer-events-auto flex items-center gap-3">
+            <div class="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse"></div>
+            <div>
+                <h1 class="font-display text-lg font-bold tracking-wider uppercase text-cyan-300 leading-none">
+                    AERO-PROJ 3D
+                </h1>
+                <p class="text-[10px] text-slate-400 tracking-widest uppercase">
+                    WGS 84 • Lambert Conic • Gleason 1892
+                </p>
+            </div>
+        </div>
+
+        <div class="hud-panel rounded-lg p-1.5 pointer-events-auto flex flex-wrap items-center gap-1">
+            <button class="mode-btn px-2.5 py-1.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-cyan-500/25 border border-cyan-400 text-cyan-200 transition" data-mode="wgs84">
+                WGS 84 (GPS)
+            </button>
+            <button class="mode-btn px-2.5 py-1.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-slate-900/70 border border-slate-700 text-slate-300 hover:border-cyan-400/60 transition" data-mode="lambert">
+                Lambert Cone
+            </button>
+            <button class="mode-btn px-2.5 py-1.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-slate-900/70 border border-slate-700 text-slate-300 hover:border-cyan-400/60 transition" data-mode="azimuthal">
+                Azimuthal Polar
+            </button>
+            <button id="toggle-gleason-top" class="px-2.5 py-1.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-amber-500/15 border border-amber-400/60 text-amber-300 hover:bg-amber-500/30 transition">
+                Gleason Overlay
+            </button>
+        </div>
+    </header>
+
+    <!-- Left Controls HUD -->
+    <aside class="fixed top-20 left-3 z-20 w-64 max-w-[calc(100vw-24px)] max-h-[calc(100vh-100px)] overflow-y-auto hud-panel rounded-lg p-3 space-y-3 text-xs">
+        <div>
+            <div class="flex items-center justify-between text-[10px] uppercase tracking-wider text-cyan-300 mb-1">
+                <span>Globe → Gleason Morph</span>
+                <span id="morph-val">0%</span>
+            </div>
+            <input id="morph-slider" type="range" min="0" max="1" step="0.01" value="0" class="w-full" />
+            <button id="animate-morph-btn" class="mt-1.5 w-full py-1.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/70 text-cyan-200 text-[10px] font-semibold uppercase tracking-wider transition">
+                ▶ Animate Transform
+            </button>
+        </div>
+
+        <div id="lambert-control" class="hidden pt-2 border-t border-slate-700/70">
+            <div class="flex items-center justify-between text-[10px] uppercase tracking-wider text-amber-300 mb-1">
+                <span>Unroll FAA Cone Chart</span>
+                <span id="unroll-val">0%</span>
+            </div>
+            <input id="unroll-slider" type="range" min="0" max="1" step="0.01" value="0" class="w-full" />
+        </div>
+
+        <div class="pt-2 border-t border-slate-700/70 space-y-2">
+            <div class="flex items-center justify-between">
+                <span class="text-[10px] uppercase tracking-wider text-amber-300">Gleason 1892 Overlay</span>
+                <button id="ab-flip-btn" class="text-[10px] px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200">
+                    A/B Flip
+                </button>
+            </div>
+            <div class="flex items-center justify-between text-[10px] text-slate-400">
+                <span>Opacity</span>
+                <span id="opacity-val">100%</span>
+            </div>
+            <input id="gleason-opacity" type="range" min="0" max="1" step="0.05" value="1" class="w-full" />
+            <div class="flex items-center justify-between text-[10px] text-slate-400">
+                <span>3D Terrain Relief</span>
+                <span id="relief-val">1.0x</span>
+            </div>
+            <input id="relief-slider" type="range" min="0" max="2.5" step="0.1" value="1.0" class="w-full" />
+        </div>
+
+        <div class="pt-2 border-t border-slate-700/70 flex flex-wrap gap-1.5">
+            <button id="toggle-network-btn" class="flex-1 text-[10px] uppercase tracking-wider py-1.5 rounded bg-sky-500/20 border border-sky-400/70 text-sky-200 transition">
+                All Paths: ON
+            </button>
+            <button id="toggle-airports-btn" class="flex-1 text-[10px] uppercase tracking-wider py-1.5 rounded bg-emerald-500/20 border border-emerald-400/70 text-emerald-200 transition">
+                Airports: ON
+            </button>
+        </div>
+
+        <div id="status-msg" class="text-[10px] text-slate-400 leading-snug">
+            Initializing 3D engine...
+        </div>
+    </aside>
+
+    <!-- Right Route & arc.js HUD -->
+    <aside class="fixed top-20 right-3 z-20 w-64 max-w-[calc(100vw-24px)] max-h-[calc(100vh-100px)] overflow-y-auto hud-panel rounded-lg p-3 space-y-2.5 text-xs">
+        <div class="text-[10px] uppercase tracking-wider text-cyan-300 font-semibold">
+            Flight Route Comparator
+        </div>
+
+        <div class="space-y-1.5">
+            <label class="block text-[10px] text-slate-400 uppercase">Origin</label>
+            <select id="origin-select" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-cyan-400"></select>
+        </div>
+
+        <div class="space-y-1.5">
+            <label class="block text-[10px] text-slate-400 uppercase">Destination</label>
+            <select id="dest-select" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200 focus:outline-none focus:border-cyan-400"></select>
+        </div>
+
+        <!-- Presets -->
+        <div class="flex gap-1.5">
+            <button class="preset-btn flex-1 text-[10px] py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-300 transition" data-from="SAN" data-to="LHR">
+                SAN → LHR
+            </button>
+            <button class="preset-btn flex-1 text-[10px] py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-300 transition" data-from="HND" data-to="JFK">
+                HND → JFK
+            </button>
+            <button class="preset-btn flex-1 text-[10px] py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-300 transition" data-from="LAX" data-to="SYD">
+                LAX → SYD
+            </button>
+        </div>
+
+        <!-- Plot Custom arc.js Route Controls -->
+        <div class="flex gap-1.5">
+            <button id="plot-arc-btn" class="flex-1 text-[10px] font-semibold uppercase tracking-wider py-1.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/70 text-cyan-200 transition">
+                + Plot Arc (arc.js)
+            </button>
+            <button id="clear-arcs-btn" class="text-[10px] uppercase tracking-wider px-2.5 py-1.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-400 hover:text-amber-300 transition">
+                Clear
+            </button>
+        </div>
+
+        <!-- Telemetry Readout -->
+        <div class="pt-2 border-t border-slate-700/70 space-y-1 text-[11px]">
+            <div class="flex justify-between">
+                <span class="text-cyan-300">Great Circle</span>
+                <span id="gc-dist" class="font-semibold">-- NM</span>
+            </div>
+            <div class="flex justify-between">
+                <span class="text-amber-300">Rhumb / Grid</span>
+                <span id="rhumb-dist" class="font-semibold">-- NM</span>
+            </div>
+            <div class="flex justify-between">
+                <span class="text-slate-400">Savings</span>
+                <span id="diff-dist" class="text-emerald-300 font-semibold">-- NM</span>
+            </div>
+            <div class="flex justify-between">
+                <span class="text-slate-400">Init Bearing</span>
+                <span id="init-bearing" class="text-slate-200">--°</span>
+            </div>
+        </div>
+
+        <div class="pt-2 border-t border-slate-700/70 text-[10px] text-slate-400 space-y-1">
+            <div><span class="inline-block w-2 h-2 rounded-full bg-cyan-400 mr-1.5"></span>Great Circle (Shortest)</div>
+            <div><span class="inline-block w-2 h-2 rounded-full bg-amber-400 mr-1.5"></span>Rhumb Line (Constant Hdg)</div>
+            <div><span class="inline-block w-2 h-2 rounded-full bg-emerald-400 mr-1.5"></span>Plotted arc.js Routes (<span id="plotted-count">0</span>)</div>
+        </div>
+    </aside>
+
+    <script>
+        // ============================================================
+        // CONSTANTS & STATE
+        // ============================================================
+        const DEG2RAD = Math.PI / 180;
+        const RAD2DEG = 180 / Math.PI;
+        const GLOBE_R = 4.2;
+        const DISK_R = 7.4;
+
+        let currentMode = 'wgs84';
+        let morphFactor = 0;       // 0 = 3D WGS 84 Globe, 1 = Flat Gleason Disk
+        let unrollFactor = 0;      // 0 = Conic Lambert, 1 = Unrolled Fan
+        let gleasonVisible = false;
+        let gleasonOpacity = 1.0;
+        let reliefScale = 1.0;
+        let showNetwork = true;
+        let showAirports = true;
+        let animatingMorph = false;
+        let morphDir = 1;
+
+        let originCode = 'SAN';
+        let destCode = 'LHR';
+
+        // Default major aviation hubs (also augmented from CSV)
+        const HUBS = {
+            SAN: { name: 'San Diego Intl', lat: 32.7338, lon: -117.1933 },
+            LAX: { name: 'Los Angeles Intl', lat: 33.9416, lon: -118.4085 },
+            JFK: { name: 'New York JFK', lat: 40.6413, lon: -73.7781 },
+            ORD: { name: 'Chicago O’Hare', lat: 41.9742, lon: -87.9073 },
+            ATL: { name: 'Atlanta Hartsfield', lat: 33.6407, lon: -84.4277 },
+            DFW: { name: 'Dallas/Fort Worth', lat: 32.8998, lon: -97.0403 },
+            DEN: { name: 'Denver Intl', lat: 39.8561, lon: -104.6737 },
+            SEA: { name: 'Seattle-Tacoma', lat: 47.4502, lon: -122.3088 },
+            LHR: { name: 'London Heathrow', lat: 51.4700, lon: -0.4543 },
+            HND: { name: 'Tokyo Haneda', lat: 35.5494, lon: 139.7798 },
+            DXB: { name: 'Dubai Intl', lat: 25.2532, lon: 55.3657 },
+            SYD: { name: 'Sydney Kingsford', lat: -33.9399, lon: 151.1753 }
+        };
+
+        const FLIGHT_NETWORK = [
+            ['SAN', 'LHR'], ['HND', 'JFK'], ['LAX', 'SYD'],
+            ['DXB', 'JFK'], ['LHR', 'HND'], ['ORD', 'DXB'],
+            ['SYD', 'DXB'], ['SEA', 'LHR'], ['ATL', 'LHR']
+        ];
+
+        // User-plotted custom airport-to-airport arcs (using arc.js)
+        let plottedRoutes = [];
+        // Loaded CSV airports for GPU point cloud
+        let csvAirports = [];
+
+        // Three.js core
+        let scene, camera, renderer, controls;
+        let groups = {};
+        let morphMesh, wgsMesh, gleasonMesh, lambertMesh, azMesh;
+        let satellites = [];
+        let satBeams = [];
+        let airportPoints = null;
+        let worldTopoData = null;
+
+        // Shared textures
+        let equirectTex = null;
+        let bumpTex = null;
+        let polarTex = null;
+        let gleasonTex = null;
+
+        function setStatus(msg) {
+            const el = document.getElementById('status-msg');
+            if (el) el.textContent = msg;
+        }
+
+        // ============================================================
+        // COORDINATE MATH & PROJECTIONS
+        // ============================================================
+        function latLonToSphere(lat, lon, r = GLOBE_R) {
+            const phi = (90 - lat) * DEG2RAD;
+            const theta = (lon + 180) * DEG2RAD;
+            return new THREE.Vector3(
+                -r * Math.sin(phi) * Math.cos(theta),
+                r * Math.cos(phi),
+                r * Math.sin(phi) * Math.sin(theta)
+            );
+        }
+
+        function latLonToGleason(lat, lon, yOffset = 0) {
+            // North pole at center (r=0), South pole at perimeter (r=DISK_R)
+            const r = ((90 - lat) / 180) * DISK_R;
+            const theta = lon * DEG2RAD;
+            return new THREE.Vector3(
+                r * Math.sin(theta),
+                yOffset,
+                r * Math.cos(theta)
+            );
+        }
+
+        function latLonToLambert(lat, lon, unroll = 0, elev = 0) {
+            // Simplified secant cone visual centered around northern hemisphere
+            const clampedLat = Math.max(-45, Math.min(89, lat));
+            const coneAngle = 0.62 * (1 - unroll);
+            const rho = ((90 - clampedLat) / 135) * 6.8 + elev * 0.15;
+            const n = 0.65;
+            const theta = lon * DEG2RAD * (n + (1 - n) * unroll * 0.35);
+            const x = rho * Math.sin(theta);
+            const z = rho * Math.cos(theta);
+            const y = (1 - unroll) * (3.2 - rho * Math.cos(coneAngle)) + unroll * elev * 0.15;
+            return new THREE.Vector3(x, y, z);
+        }
+
+        function projectPoint(lat, lon, elev = 0) {
+            if (morphFactor > 0.001) {
+                const a = latLonToSphere(lat, lon, GLOBE_R + elev);
+                const b = latLonToGleason(lat, lon, elev);
+                return a.lerp(b, morphFactor);
+            }
+            if (currentMode === 'lambert') {
+                return latLonToLambert(lat, lon, unrollFactor, elev);
+            }
+            if (currentMode === 'azimuthal') {
+                return latLonToGleason(lat, lon, elev);
+            }
+            return latLonToSphere(lat, lon, GLOBE_R + elev);
+        }
+
+        // Great Circle sampling using springmeyer/arc.js when available
+        function sampleGreatCircle(wp1, wp2, steps = 72) {
+            if (window.arc && typeof window.arc.GreatCircle === 'function') {
+                try {
+                    const gc = new window.arc.GreatCircle(
+                        { x: wp1.lon, y: wp1.lat },
+                        { x: wp2.lon, y: wp2.lat }
+                    );
+                    const line = gc.Arc(steps, { offset: 10 });
+                    const rawCoords = [];
+                    if (line.geometries && line.geometries.length > 0) {
+                        line.geometries.forEach(g => {
+                            if (g.coords) g.coords.forEach(c => rawCoords.push({ lon: c[0], lat: c[1] }));
+                        });
+                    }
+                    if (rawCoords.length > 1) return rawCoords;
+                } catch (e) {
+                    console.warn('arc.js fallback to spherical slerp:', e);
+                }
+            }
+
+            const v1 = latLonToSphere(wp1.lat, wp1.lon, 1).normalize();
+            const v2 = latLonToSphere(wp2.lat, wp2.lon, 1).normalize();
+            const omega = Math.acos(Math.max(-1, Math.min(1, v1.dot(v2))));
+            const pts = [];
+            for (let i = 0; i <= steps; i++) {
+                const t = i / steps;
+                const v = omega < 1e-4 ? v1.clone() :
+                    v1.clone().multiplyScalar(Math.sin((1 - t) * omega) / Math.sin(omega))
+                      .add(v2.clone().multiplyScalar(Math.sin(t * omega) / Math.sin(omega))).normalize();
+                const lat = Math.asin(Math.max(-1, Math.min(1, v.y))) * RAD2DEG;
+                const lon = ((Math.atan2(v.z, -v.x) * RAD2DEG - 180) + 540) % 360 - 180;
+                pts.push({ lat, lon });
+            }
+            return pts;
+        }
+
+        function sampleRhumbLine(wp1, wp2, steps = 64) {
+            const pts = [];
+            let dLon = wp2.lon - wp1.lon;
+            if (dLon > 180) dLon -= 360;
+            if (dLon < -180) dLon += 360;
+            for (let i = 0; i <= steps; i++) {
+                const t = i / steps;
+                pts.push({
+                    lat: wp1.lat + (wp2.lat - wp1.lat) * t,
+                    lon: wp1.lon + dLon * t
+                });
+            }
+            return pts;
+        }
+
+        function haversineNM(wp1, wp2) {
+            const R_NM = 3440.065;
+            const dLat = (wp2.lat - wp1.lat) * DEG2RAD;
+            const dLon = (wp2.lon - wp1.lon) * DEG2RAD;
+            const a = Math.sin(dLat / 2) ** 2 +
+                      Math.cos(wp1.lat * DEG2RAD) * Math.cos(wp2.lat * DEG2RAD) * Math.sin(dLon / 2) ** 2;
+            return 2 * R_NM * Math.asin(Math.sqrt(a));
+        }
+
+        function rhumbDistanceNM(wp1, wp2) {
+            const R_NM = 3440.065;
+            const lat1 = wp1.lat * DEG2RAD;
+            const lat2 = wp2.lat * DEG2RAD;
+            const dLat = lat2 - lat1;
+            let dLon = Math.abs(wp2.lon - wp1.lon) * DEG2RAD;
+            if (dLon > Math.PI) dLon = 2 * Math.PI - dLon;
+            const dPsi = Math.log(Math.tan(Math.PI / 4 + lat2 / 2) / Math.tan(Math.PI / 4 + lat1 / 2));
+            const q = Math.abs(dPsi) > 1e-10 ? dLat / dPsi : Math.cos(lat1);
+            return Math.sqrt(dLat * dLat + q * q * dLon * dLon) * R_NM;
+        }
+
+        function initialBearing(wp1, wp2) {
+            const lat1 = wp1.lat * DEG2RAD;
+            const lat2 = wp2.lat * DEG2RAD;
+            const dLon = (wp2.lon - wp1.lon) * DEG2RAD;
+            const y = Math.sin(dLon) * Math.cos(lat2);
+            const x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+            return (Math.atan2(y, x) * RAD2DEG + 360) % 360;
+        }
+
+        // ============================================================
+        // TEXTURE GENERATORS (d3-geo + Topographic Relief)
+        // ============================================================
+        function createEquirectangularTexture(topo) {
+            const w = 1024, h = 512;
+            const canvas = document.createElement('canvas');
+            canvas.width = w; canvas.height = h;
+            const ctx = canvas.getContext('2d');
+
+            // Deep ocean gradient
+            const grad = ctx.createLinearGradient(0, 0, 0, h);
+            grad.addColorStop(0, '#071426');
+            grad.addColorStop(0.5, '#092238');
+            grad.addColorStop(1, '#061221');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, w, h);
+
+            if (topo && window.d3 && window.topojson) {
+                const countries = topojson.feature(topo, topo.objects.countries);
+                const proj = d3.geoEquirectangular().fitSize([w, h], { type: 'Sphere' });
+                const path = d3.geoPath(proj, ctx);
+
+                // Graticule
+                ctx.beginPath();
+                path(d3.geoGraticule10());
+                ctx.strokeStyle = 'rgba(34,211,238,0.14)';
+                ctx.lineWidth = 0.7;
+                ctx.stroke();
+
+                // Landmasses (topo emerald/ochre style)
+                ctx.beginPath();
+                path(countries);
+                ctx.fillStyle = '#1d4d3e';
+                ctx.fill();
+                ctx.strokeStyle = '#38bdf8';
+                ctx.lineWidth = 0.9;
+                ctx.stroke();
+            } else {
+                // Fallback grid
+                ctx.strokeStyle = 'rgba(34,211,238,0.22)';
+                for (let x = 0; x < w; x += 64) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
+                for (let y = 0; y < h; y += 64) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
+            }
+
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.needsUpdate = true;
+            return tex;
+        }
+
+        function createBumpTexture(topo) {
+            const w = 512, h = 256;
+            const canvas = document.createElement('canvas');
+            canvas.width = w; canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#111111';
+            ctx.fillRect(0, 0, w, h);
+            if (topo && window.d3 && window.topojson) {
+                const countries = topojson.feature(topo, topo.objects.countries);
+                const proj = d3.geoEquirectangular().fitSize([w, h], { type: 'Sphere' });
+                const path = d3.geoPath(proj, ctx);
+                ctx.beginPath();
+                path(countries);
+                ctx.fillStyle = '#bbbbbb';
+                ctx.fill();
+            }
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        function createGleasonTextures(topo) {
+            const size = 1024;
+            const canvas = document.createElement('canvas');
+            canvas.width = size; canvas.height = size;
+            const ctx = canvas.getContext('2d');
+            const c = size / 2;
+            const rMax = size * 0.48;
+
+            ctx.fillStyle = '#081320';
+            ctx.fillRect(0, 0, size, size);
+
+            // Outer Antarctic ice wall ring
+            ctx.beginPath();
+            ctx.arc(c, c, rMax, 0, Math.PI * 2);
+            ctx.fillStyle = '#0b1e30';
+            ctx.fill();
+            ctx.lineWidth = 10;
+            ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
+            ctx.stroke();
+
+            // 24-hour longitude spokes
+            for (let i = 0; i < 24; i++) {
+                const ang = (i / 24) * Math.PI * 2;
+                ctx.beginPath();
+                ctx.moveTo(c, c);
+                ctx.lineTo(c + Math.cos(ang) * rMax, c + Math.sin(ang) * rMax);
+                ctx.strokeStyle = 'rgba(245, 158, 11, 0.25)';
+                ctx.lineWidth = 1;
+                ctx.stroke();
+            }
+
+            // Latitude rings (Cancer, Equator, Capricorn)
+            [
+                { frac: (90 - 23.4) / 180, color: 'rgba(245,158,11,0.5)' },
+                { frac: 0.5, color: 'rgba(34,211,238,0.6)' },
+                { frac: (90 + 23.4) / 180, color: 'rgba(245,158,11,0.5)' }
+            ].forEach(ring => {
+                ctx.beginPath();
+                ctx.arc(c, c, rMax * ring.frac, 0, Math.PI * 2);
+                ctx.strokeStyle = ring.color;
+                ctx.lineWidth = 1.6;
+                ctx.stroke();
+            });
+
+            // Real coastlines via d3 geoAzimuthalEquidistant
+            if (topo && window.d3 && window.topojson) {
+                const countries = topojson.feature(topo, topo.objects.countries);
+                const proj = d3.geoAzimuthalEquidistant()
+                    .rotate([0, -90])
+                    .translate([c, c])
+                    .scale(rMax / Math.PI)
+                    .clipAngle(179);
+                const path = d3.geoPath(proj, ctx);
+
+                ctx.beginPath();
+                path(countries);
+                ctx.fillStyle = '#265c45';
+                ctx.fill();
+                ctx.strokeStyle = '#fbbf24';
+                ctx.lineWidth = 1.1;
+                ctx.stroke();
+            }
+
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.needsUpdate = true;
+            return tex;
+        }
+
+        // ============================================================
+        // SCENE BUILDERS
+        // ============================================================
+        function buildWGS84() {
+            const group = groups.wgs84;
+            const geo = new THREE.SphereGeometry(GLOBE_R, 72, 48);
+            const mat = new THREE.MeshStandardMaterial({
+                color: 0xffffff,
+                roughness: 0.72,
+                metalness: 0.12,
+                bumpScale: 0.08 * reliefScale
+            });
+            wgsMesh = new THREE.Mesh(geo, mat);
+            group.add(wgsMesh);
+
+            // Subtle atmosphere glow
+            const atmoGeo = new THREE.SphereGeometry(GLOBE_R * 1.035, 48, 32);
+            const atmoMat = new THREE.MeshBasicMaterial({
+                color: 0x22d3ee,
+                transparent: true,
+                opacity: 0.07,
+                side: THREE.BackSide
+            });
+            group.add(new THREE.Mesh(atmoGeo, atmoMat));
+
+            // Orbiting GPS satellites
+            const satGeo = new THREE.BoxGeometry(0.16, 0.08, 0.08);
+            const satMat = new THREE.MeshBasicMaterial({ color: 0x22d3ee });
+            for (let i = 0; i < 6; i++) {
+                const s = new THREE.Mesh(satGeo, satMat);
+                s.userData = {
+                    radius: GLOBE_R + 1.35 + (i % 2) * 0.4,
+                    speed: 0.28 + (i % 3) * 0.08,
+                    phase: (i / 6) * Math.PI * 2,
+                    inc: (i % 2 === 0 ? 55 : -55) * DEG2RAD
+                };
+                satellites.push(s);
+                group.add(s);
+
+                const beamGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]);
+                const beamMat = new THREE.LineBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.28 });
+                const beam = new THREE.Line(beamGeo, beamMat);
+                satBeams.push(beam);
+                group.add(beam);
+            }
+        }
+
+        function buildLambert() {
+            const group = groups.lambert;
+            const geo = new THREE.CylinderGeometry(0.8, 6.2, 5.2, 72, 1, true);
+            const mat = new THREE.MeshStandardMaterial({
+                color: 0xffffff,
+                side: THREE.DoubleSide,
+                transparent: true,
+                opacity: 0.92,
+                roughness: 0.7
+            });
+            lambertMesh = new THREE.Mesh(geo, mat);
+            lambertMesh.position.y = 0.6;
+            group.add(lambertMesh);
+            group.visible = false;
+        }
+
+        function buildAzimuthal() {
+            const group = groups.azimuthal;
+            const geo = new THREE.CircleGeometry(DISK_R, 96);
+            geo.rotateX(-Math.PI / 2);
+            const mat = new THREE.MeshStandardMaterial({
+                color: 0xffffff,
+                side: THREE.DoubleSide,
+                roughness: 0.75
+            });
+            azMesh = new THREE.Mesh(geo, mat);
+            group.add(azMesh);
+            group.visible = false;
+        }
+
+        function buildGleasonOverlay() {
+            const group = groups.gleason;
+            const geo = new THREE.CircleGeometry(DISK_R, 96);
+            geo.rotateX(-Math.PI / 2);
+            const mat = new THREE.MeshStandardMaterial({
+                color: 0xffffff,
+                side: THREE.DoubleSide,
+                transparent: true,
+                opacity: gleasonOpacity,
+                roughness: 0.72,
+                bumpScale: 0.06 * reliefScale
+            });
+            gleasonMesh = new THREE.Mesh(geo, mat);
+            gleasonMesh.position.y = 0.02;
+            group.add(gleasonMesh);
+            group.visible = gleasonVisible;
+        }
+
+        function buildMorphSurface() {
+            const group = groups.morph;
+            const segX = 72, segY = 36;
+            const geo = new THREE.PlaneGeometry(1, 1, segX, segY);
+            const mat = new THREE.MeshStandardMaterial({
+                color: 0xffffff,
+                side: THREE.DoubleSide,
+                roughness: 0.72
+            });
+            morphMesh = new THREE.Mesh(geo, mat);
+            group.add(morphMesh);
+            group.visible = false;
+            updateMorphGeometry();
+        }
+
+        function updateMorphGeometry() {
+            if (!morphMesh) return;
+            const pos = morphMesh.geometry.attributes.position;
+            const uv = morphMesh.geometry.attributes.uv;
+            for (let i = 0; i < pos.count; i++) {
+                const u = uv.getX(i);
+                const v = uv.getY(i);
+                const lon = u * 360 - 180;
+                const lat = v * 180 - 90;
+                const pA = latLonToSphere(lat, lon, GLOBE_R);
+                const pB = latLonToGleason(lat, lon, 0);
+                const p = pA.lerp(pB, morphFactor);
+                pos.setXYZ(i, p.x, p.y, p.z);
+            }
+            pos.needsUpdate = true;
+            morphMesh.geometry.computeVertexNormals();
+        }
+
+        function applyTextures() {
+            if (wgsMesh && equirectTex) {
+                wgsMesh.material.map = equirectTex;
+                wgsMesh.material.bumpMap = bumpTex;
+                wgsMesh.material.needsUpdate = true;
+            }
+            if (lambertMesh && equirectTex) {
+                lambertMesh.material.map = equirectTex;
+                lambertMesh.material.needsUpdate = true;
+            }
+            if (morphMesh && equirectTex) {
+                morphMesh.material.map = equirectTex;
+                morphMesh.material.needsUpdate = true;
+            }
+            if (azMesh && polarTex) {
+                azMesh.material.map = polarTex;
+                azMesh.material.needsUpdate = true;
+            }
+            if (gleasonMesh && gleasonTex) {
+                gleasonMesh.material.map = gleasonTex;
+                gleasonMesh.material.bumpMap = bumpTex;
+                gleasonMesh.material.needsUpdate = true;
+            }
+        }
+
+        // ============================================================
+        // HUBS, AIRPORTS CLOUD & ROUTES
+        // ============================================================
+        function clearGroup(g) {
+            while (g.children.length > 0) {
+                const obj = g.children[0];
+                if (obj.geometry) obj.geometry.dispose();
+                if (obj.material) obj.material.dispose();
+                g.remove(obj);
+            }
+        }
+
+        function updateAirportCloud() {
+            if (airportPoints) {
+                groups.airports.remove(airportPoints);
+                airportPoints.geometry.dispose();
+                airportPoints.material.dispose();
+                airportPoints = null;
+            }
+            if (!showAirports || csvAirports.length === 0) return;
+
+            const positions = new Float32Array(csvAirports.length * 3);
+            for (let i = 0; i < csvAirports.length; i++) {
+                const p = projectPoint(csvAirports[i].lat, csvAirports[i].lon, 0.04);
+                positions[i * 3] = p.x;
+                positions[i * 3 + 1] = p.y;
+                positions[i * 3 + 2] = p.z;
+            }
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            const mat = new THREE.PointsMaterial({
+                color: 0x34d399,
+                size: 0.09,
+                transparent: true,
+                opacity: 0.72
+            });
+            airportPoints = new THREE.Points(geo, mat);
+            groups.airports.add(airportPoints);
+        }
+
+        function updateHubsAndRoutes() {
+            clearGroup(groups.route);
+
+            // Helper: map points with a slight raised arc from takeoff to destination
+            // (prominent on the flat Gleason / Azimuthal map and morphing smoothly from the globe)
+            function projectArcPoints(pts, baseElev, maxArcScale = 1.0) {
+                const n = pts.length;
+                if (n < 2) return pts.map(pt => projectPoint(pt.lat, pt.lon, baseElev));
+                const flatWeight = (gleasonVisible || currentMode === 'azimuthal') ? 1 : morphFactor;
+                const chord = projectPoint(pts[0].lat, pts[0].lon, 0)
+                    .distanceTo(projectPoint(pts[n - 1].lat, pts[n - 1].lon, 0));
+                const peakArc = Math.min(2.2, Math.max(0.28, chord * 0.16)) * maxArcScale * flatWeight;
+
+                return pts.map((pt, i) => {
+                    const t = i / (n - 1);
+                    const arcLift = Math.sin(t * Math.PI) * peakArc;
+                    return projectPoint(pt.lat, pt.lon, baseElev + arcLift);
+                });
+            }
+
+            // 1. Major Hub Markers
+            const hubGeo = new THREE.SphereGeometry(0.08, 12, 12);
+            Object.entries(HUBS).forEach(([code, info]) => {
+                const isSelected = code === originCode || code === destCode;
+                const mat = new THREE.MeshBasicMaterial({
+                    color: isSelected ? 0xf59e0b : 0x22d3ee
+                });
+                const mesh = new THREE.Mesh(hubGeo, mat);
+                mesh.position.copy(projectPoint(info.lat, info.lon, 0.06));
+                groups.route.add(mesh);
+            });
+
+            // 2. Network Flight Paths
+            if (showNetwork) {
+                FLIGHT_NETWORK.forEach(([from, to]) => {
+                    if (!HUBS[from] || !HUBS[to]) return;
+                    const pts = projectArcPoints(sampleGreatCircle(HUBS[from], HUBS[to], 48), 0.08, 0.85);
+                    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+                    const mat = new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.34 });
+                    groups.route.add(new THREE.Line(geo, mat));
+                });
+            }
+
+            // 2B. User-Plotted arc.js Routes
+            plottedRoutes.forEach(([from, to]) => {
+                if (!HUBS[from] || !HUBS[to]) return;
+                const pts = projectArcPoints(sampleGreatCircle(HUBS[from], HUBS[to], 72), 0.12, 1.0);
+                const geo = new THREE.BufferGeometry().setFromPoints(pts);
+                const mat = new THREE.LineBasicMaterial({ color: 0x10b981, transparent: true, opacity: 0.92 });
+                groups.route.add(new THREE.Line(geo, mat));
+            });
+
+            const plottedCount = document.getElementById('plotted-count');
+            if (plottedCount) plottedCount.textContent = String(plottedRoutes.length);
+
+            // 3. Selected Great Circle vs Rhumb Route
+            const wp1 = HUBS[originCode];
+            const wp2 = HUBS[destCode];
+            if (wp1 && wp2) {
+                const gcPts = projectArcPoints(sampleGreatCircle(wp1, wp2, 72), 0.16, 1.1);
+                groups.route.add(new THREE.Line(
+                    new THREE.BufferGeometry().setFromPoints(gcPts),
+                    new THREE.LineBasicMaterial({ color: 0x22d3ee, linewidth: 2 })
+                ));
+
+                const rhPts = projectArcPoints(sampleRhumbLine(wp1, wp2, 64), 0.14, 0.72);
+                groups.route.add(new THREE.Line(
+                    new THREE.BufferGeometry().setFromPoints(rhPts),
+                    new THREE.LineBasicMaterial({ color: 0xf59e0b, linewidth: 2 })
+                ));
+
+                const gcNM = haversineNM(wp1, wp2);
+                const rhNM = rhumbDistanceNM(wp1, wp2);
+                const brg = initialBearing(wp1, wp2);
+                document.getElementById('gc-dist').textContent = `${Math.round(gcNM).toLocaleString()} NM`;
+                document.getElementById('rhumb-dist').textContent = `${Math.round(rhNM).toLocaleString()} NM`;
+                document.getElementById('diff-dist').textContent = `${Math.max(0, Math.round(rhNM - gcNM)).toLocaleString()} NM`;
+                document.getElementById('init-bearing').textContent = `${brg.toFixed(1)}°`;
+            }
+
+            updateAirportCloud();
+        }
+
+        function setMode(mode) {
+            currentMode = mode;
+            morphFactor = 0;
+            animatingMorph = false;
+            document.getElementById('morph-slider').value = '0';
+            document.getElementById('morph-val').textContent = '0%';
+
+            groups.wgs84.visible = (mode === 'wgs84' && !gleasonVisible);
+            groups.lambert.visible = (mode === 'lambert' && !gleasonVisible);
+            groups.azimuthal.visible = (mode === 'azimuthal' && !gleasonVisible);
+            groups.morph.visible = false;
+            groups.gleason.visible = gleasonVisible;
+
+            document.getElementById('lambert-control').classList.toggle('hidden', mode !== 'lambert');
+
+            document.querySelectorAll('.mode-btn').forEach(btn => {
+                const active = btn.dataset.mode === mode;
+                btn.className = active
+                    ? 'mode-btn px-2.5 py-1.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-cyan-500/25 border border-cyan-400 text-cyan-200 transition'
+                    : 'mode-btn px-2.5 py-1.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-slate-900/70 border border-slate-700 text-slate-300 hover:border-cyan-400/60 transition';
+            });
+
+            updateHubsAndRoutes();
+        }
+
+        // ============================================================
+        // DATA LOADERS (World Atlas + Airports CSV)
+        // ============================================================
+        async function loadWorldAtlas() {
+            try {
+                const res = await fetch('https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json');
+                if (!res.ok) throw new Error('Atlas fetch failed');
+                worldTopoData = await res.json();
+                equirectTex = createEquirectangularTexture(worldTopoData);
+                bumpTex = createBumpTexture(worldTopoData);
+                gleasonTex = createGleasonTextures(worldTopoData);
+                polarTex = gleasonTex;
+                applyTextures();
+                setStatus('World coastlines & Gleason 1892 textures loaded.');
+            } catch (e) {
+                equirectTex = createEquirectangularTexture(null);
+                gleasonTex = createGleasonTextures(null);
+                polarTex = gleasonTex;
+                applyTextures();
+                setStatus('Loaded fallback grid (offline mode).');
+            }
+        }
+
+        function populateSelects() {
+            const originSel = document.getElementById('origin-select');
+            const destSel = document.getElementById('dest-select');
+            const codes = Object.keys(HUBS).sort();
+            const optsHtml = codes.map(c => `<option value="${c}">${c} — ${HUBS[c].name}</option>`).join('');
+            originSel.innerHTML = optsHtml;
+            destSel.innerHTML = optsHtml;
+            originSel.value = originCode;
+            destSel.value = destCode;
+        }
+
+        async function loadAirportsCSV() {
+            try {
+                const res = await fetch('https://ik.imagekit.io/pr9qhu2he/airports.csv');
+                if (!res.ok) throw new Error('CSV fetch failed');
+                const text = await res.text();
+                const lines = text.split(/\r?\n/);
+                if (lines.length < 2) return;
+
+                const header = lines[0].split(',').map(h => h.replace(/"/g, '').trim().toLowerCase());
+                const iLat = header.findIndex(h => h.includes('lat'));
+                const iLon = header.findIndex(h => h.includes('lon'));
+                const iName = header.findIndex(h => h === 'name' || h.includes('airport'));
+                const iIata = header.findIndex(h => h === 'iata_code' || h === 'iata' || h === 'code');
+                const iType = header.findIndex(h => h === 'type');
+
+                const parsed = [];
+                for (let i = 1; i < lines.length && parsed.length < 3500; i++) {
+                    const row = lines[i];
+                    if (!row) continue;
+                    const cols = row.split(/,(?=(?:(?:[^"]*"){2})*[^"]*$)/).map(c => c.replace(/^"|"$/g, '').trim());
+                    const lat = parseFloat(cols[iLat]);
+                    const lon = parseFloat(cols[iLon]);
+                    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+                    const type = iType >= 0 ? (cols[iType] || '').toLowerCase() : '';
+                    if (iType >= 0 && type && !type.includes('large') && !type.includes('medium')) continue;
+
+                    const iata = iIata >= 0 ? (cols[iIata] || '').toUpperCase() : '';
+                    const name = iName >= 0 ? (cols[iName] || iata || 'Airport') : 'Airport';
+                    parsed.push({ lat, lon, name, iata });
+                    if (iata && iata.length === 3 && !HUBS[iata] && Object.keys(HUBS).length < 250) {
+                        HUBS[iata] = { name, lat, lon };
+                    }
+                }
+                csvAirports = parsed;
+                populateSelects();
+                updateHubsAndRoutes();
+                setStatus(`Ready: ${csvAirports.length.toLocaleString()} airports & arc.js active.`);
+            } catch (e) {
+                console.warn('Airports CSV skipped:', e);
+            }
+        }
+
+        // ============================================================
+        // UI WIRING
+        // ============================================================
+        function initUI() {
+            populateSelects();
+
+            const originSel = document.getElementById('origin-select');
+            const destSel = document.getElementById('dest-select');
+
+            originSel.addEventListener('change', () => { originCode = originSel.value; updateHubsAndRoutes(); });
+            destSel.addEventListener('change', () => { destCode = destSel.value; updateHubsAndRoutes(); });
+
+            document.querySelectorAll('.preset-btn').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    originCode = btn.dataset.from;
+                    destCode = btn.dataset.to;
+                    originSel.value = originCode;
+                    destSel.value = destCode;
+                    updateHubsAndRoutes();
+                });
+            });
+
+            document.getElementById('plot-arc-btn').addEventListener('click', () => {
+                if (originCode && destCode && originCode !== destCode) {
+                    const exists = plottedRoutes.some(([f, t]) => f === originCode && t === destCode);
+                    if (!exists) plottedRoutes.push([originCode, destCode]);
+                    updateHubsAndRoutes();
+                }
+            });
+
+            document.getElementById('clear-arcs-btn').addEventListener('click', () => {
+                plottedRoutes = [];
+                updateHubsAndRoutes();
+            });
+
+            document.querySelectorAll('.mode-btn').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    gleasonVisible = false;
+                    setMode(btn.dataset.mode);
+                });
+            });
+
+            const toggleGleason = () => {
+                gleasonVisible = !gleasonVisible;
+                groups.gleason.visible = gleasonVisible;
+                if (morphFactor < 0.001) {
+                    groups.wgs84.visible = (!gleasonVisible && currentMode === 'wgs84');
+                    groups.lambert.visible = (!gleasonVisible && currentMode === 'lambert');
+                    groups.azimuthal.visible = (!gleasonVisible && currentMode === 'azimuthal');
+                }
+                updateHubsAndRoutes();
+            };
+            document.getElementById('toggle-gleason-top').addEventListener('click', toggleGleason);
+            document.getElementById('ab-flip-btn').addEventListener('click', toggleGleason);
+
+            document.getElementById('gleason-opacity').addEventListener('input', e => {
+                gleasonOpacity = parseFloat(e.target.value);
+                document.getElementById('opacity-val').textContent = `${Math.round(gleasonOpacity * 100)}%`;
+                if (gleasonMesh) gleasonMesh.material.opacity = gleasonOpacity;
+            });
+
+            document.getElementById('relief-slider').addEventListener('input', e => {
+                reliefScale = parseFloat(e.target.value);
+                document.getElementById('relief-val').textContent = `${reliefScale.toFixed(1)}x`;
+                if (wgsMesh) wgsMesh.material.bumpScale = 0.08 * reliefScale;
+                if (gleasonMesh) gleasonMesh.material.bumpScale = 0.06 * reliefScale;
+            });
+
+            document.getElementById('unroll-slider').addEventListener('input', e => {
+                unrollFactor = parseFloat(e.target.value);
+                document.getElementById('unroll-val').textContent = `${Math.round(unrollFactor * 100)}%`;
+                updateHubsAndRoutes();
+            });
+
+            document.getElementById('morph-slider').addEventListener('input', e => {
+                animatingMorph = false;
+                applyMorph(parseFloat(e.target.value));
+            });
+
+            document.getElementById('animate-morph-btn').addEventListener('click', () => {
+                morphDir = morphFactor >= 0.99 ? -1 : 1;
+                animatingMorph = true;
+            });
+
+            document.getElementById('toggle-network-btn').addEventListener('click', e => {
+                showNetwork = !showNetwork;
+                e.target.textContent = `All Paths: ${showNetwork ? 'ON' : 'OFF'}`;
+                updateHubsAndRoutes();
+            });
+
+            document.getElementById('toggle-airports-btn').addEventListener('click', e => {
+                showAirports = !showAirports;
+                e.target.textContent = `Airports: ${showAirports ? 'ON' : 'OFF'}`;
+                updateAirportCloud();
+            });
+        }
+
+        function applyMorph(val) {
+            morphFactor = Math.max(0, Math.min(1, val));
+            document.getElementById('morph-slider').value = String(morphFactor);
+            document.getElementById('morph-val').textContent = `${Math.round(morphFactor * 100)}%`;
+            const useMorph = morphFactor > 0.001;
+            groups.morph.visible = useMorph;
+            if (useMorph) {
+                groups.wgs84.visible = false;
+                groups.lambert.visible = false;
+                groups.azimuthal.visible = false;
+                groups.gleason.visible = gleasonVisible && morphFactor > 0.95;
+                updateMorphGeometry();
+            } else {
+                groups.wgs84.visible = (currentMode === 'wgs84' && !gleasonVisible);
+                groups.lambert.visible = (currentMode === 'lambert' && !gleasonVisible);
+                groups.azimuthal.visible = (currentMode === 'azimuthal' && !gleasonVisible);
+                groups.gleason.visible = gleasonVisible;
+            }
+            updateHubsAndRoutes();
+        }
+
+        // ============================================================
+        // INIT & ANIMATION LOOP
+        // ============================================================
+        function animate(now) {
+            requestAnimationFrame(animate);
+            const t = (now || 0) * 0.001;
+
+            if (animatingMorph) {
+                const next = morphFactor + morphDir * 0.012;
+                if (next >= 1 || next <= 0) {
+                    applyMorph(next >= 1 ? 1 : 0);
+                    animatingMorph = false;
+                } else {
+                    applyMorph(next);
+                }
+            }
+
+            if (currentMode === 'wgs84' && morphFactor < 0.001 && !gleasonVisible) {
+                const wp = HUBS[originCode];
+                const originPos = wp ? latLonToSphere(wp.lat, wp.lon, GLOBE_R) : new THREE.Vector3(0, GLOBE_R, 0);
+                satellites.forEach((s, idx) => {
+                    const u = s.userData;
+                    const ang = t * u.speed + u.phase;
+                    s.position.set(
+                        Math.cos(ang) * u.radius,
+                        Math.sin(ang) * Math.sin(u.inc) * u.radius,
+                        Math.sin(ang) * Math.cos(u.inc) * u.radius
+                    );
+                    const beam = satBeams[idx];
+                    if (beam) {
+                        const pos = beam.geometry.attributes.position;
+                        pos.setXYZ(0, s.position.x, s.position.y, s.position.z);
+                        pos.setXYZ(1, originPos.x, originPos.y, originPos.z);
+                        pos.needsUpdate = true;
+                    }
+                });
+            }
+
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        window.onload = function () {
+            const container = document.getElementById('canvas-container');
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x070a10);
+
+            camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 200);
+            camera.position.set(0, 6.5, 13.5);
+
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+            container.appendChild(renderer.domElement);
+
+            controls = new THREE.OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.dampingFactor = 0.06;
+            controls.minDistance = 5.5;
+            controls.maxDistance = 35;
+
+            scene.add(new THREE.AmbientLight(0xdbeafe, 0.78));
+            const sun = new THREE.DirectionalLight(0xffffff, 0.95);
+            sun.position.set(12, 16, 10);
+            scene.add(sun);
+
+            groups.wgs84 = new THREE.Group();
+            groups.lambert = new THREE.Group();
+            groups.azimuthal = new THREE.Group();
+            groups.gleason = new THREE.Group();
+            groups.morph = new THREE.Group();
+            groups.route = new THREE.Group();
+            groups.airports = new THREE.Group();
+            Object.values(groups).forEach(g => scene.add(g));
+
+            buildWGS84();
+            buildLambert();
+            buildAzimuthal();
+            buildGleasonOverlay();
+            buildMorphSurface();
+
+            initUI();
+            updateHubsAndRoutes();
+            loadWorldAtlas();
+            loadAirportsCSV();
+
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+
+            animate();
+        };
+    </script>
+</body>
+</html>

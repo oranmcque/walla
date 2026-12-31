@@ -1,0 +1,6 @@
+{
+  "name": "Walla Walla",
+  "description": "Investigation wall, vault receipt archive, red-string pattern analysis, anomaly scoring, and 3D flight-path correlation workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
