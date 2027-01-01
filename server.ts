@@ -2228,10 +2228,10 @@ app.get('/api/backup/db', async (_req: Request, res: Response) => {
 // VITE DEV MIDDLEWARE / PRODUCTION STATIC SERVING
 // ============================================================
 async function start() {
-  const port = Number(process.env.PORT || 3000);
+  const port = Number(process.env.PORT || 7001);
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false},
       appType: 'spa',
     });
     app.use(vite.middlewares);
