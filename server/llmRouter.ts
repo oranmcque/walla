@@ -13,6 +13,7 @@ import {
   setLastSwitchEvent,
   setStickySessionKey,
 } from './llmConfig';
+import { applyAuthCredentials, loadGatewayConfig } from './gatewayConfig';
 import { assertSafeUrl } from './urlSafety';
 
 export interface MultimodalAttachment {
@@ -34,7 +35,7 @@ export interface LlmCallOptions {
 
 function normalizeCompletionsUrl(baseUrl: string): string {
   const clean = baseUrl.replace(/\/+$/, '');
-  if (clean.endsWith('/chat/completions')) return clean;
+  if (clean.endsWith('/chat/completions') || clean.endsWith('/completions')) return clean;
   if (clean.endsWith('/v1')) return `${clean}/chat/completions`;
   return `${clean}/v1/chat/completions`;
 }
@@ -115,7 +116,12 @@ async function invokeSingleKey(
     key.model?.trim() ||
     LLM_PROVIDER_META[key.provider].defaultModel;
 
-  if (key.provider === 'gemini') {
+  const gw = loadGatewayConfig();
+  const keyBaseTrimmed = (key.baseUrl || '').trim();
+  const isCustomGeminiEndpoint =
+    key.provider === 'gemini' && (Boolean(key.useKeygate) || /^https?:\/\//i.test(keyBaseTrimmed));
+
+  if (key.provider === 'gemini' && !isCustomGeminiEndpoint) {
     const ai = new GoogleGenAI({
       apiKey: key.apiKey,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
@@ -160,14 +166,23 @@ async function invokeSingleKey(
     return interaction.output_text ?? '';
   }
 
-  // OpenAI-compatible providers: Groq, OpenRouter, DeepSeek, NanoGPT, Custom
-  const baseUrl = (key.baseUrl || LLM_PROVIDER_META[key.provider].defaultBaseUrl || '').trim();
-  if (!baseUrl) {
-    throw new Error(`Base URL is missing for key "${key.label}".`);
+  // OpenAI-compatible providers (Groq, OpenRouter, DeepSeek, NanoGPT, Custom, or Gemini via Keygate / custom endpoint)
+  const useGwBase = Boolean((key.useKeygate || (gw.enabled && !key.apiKey.trim())) && !keyBaseTrimmed);
+  const baseUrl = (
+    keyBaseTrimmed ||
+    (useGwBase ? gw.baseUrl : LLM_PROVIDER_META[key.provider].defaultBaseUrl) ||
+    ''
+  ).trim();
+  if (!baseUrl || !/^https?:\/\//i.test(baseUrl)) {
+    throw new Error(`A valid http:// or https:// Base URL is missing for key "${key.label}".`);
   }
-  await assertSafeUrl(baseUrl, { allowPrivate: key.provider === 'custom' });
-
   const endpoint = normalizeCompletionsUrl(baseUrl);
+  const allowPrivate = Boolean(
+    key.provider === 'custom' || (gw.allowPrivateHost && (key.useKeygate || gw.enabled))
+  );
+  await assertSafeUrl(endpoint, { allowPrivate });
+
+  const endpointUrl = new URL(endpoint);
   const sysPrompt = opts.expectJson
     ? `${sysCombined}\n\nRespond strictly with valid JSON matching the requested structure. Do not wrap in markdown fences.`
     : sysCombined;
@@ -183,19 +198,32 @@ async function invokeSingleKey(
     ],
   };
 
-  if (opts.expectJson && key.provider !== 'nanogpt' && key.provider !== 'openrouter') {
+  if (
+    opts.expectJson &&
+    key.provider !== 'nanogpt' &&
+    key.provider !== 'openrouter' &&
+    key.provider !== 'gemini'
+  ) {
     body.response_format = { type: 'json_object' };
   }
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    Authorization: `Bearer ${key.apiKey}`,
   };
   if (key.provider === 'openrouter') {
     headers['X-Title'] = 'Walla Walla Research Engine';
   }
+  applyAuthCredentials({
+    headers,
+    url: endpointUrl,
+    apiKey: key.apiKey,
+    authHeader: key.authHeader,
+    useKeygate: key.useKeygate,
+    defaultHeaderName: 'Authorization',
+    defaultHeaderPrefix: 'Bearer ',
+  });
 
-  const response = await fetch(endpoint, {
+  const response = await fetch(endpointUrl.toString(), {
     method: 'POST',
     headers,
     body: JSON.stringify(body),
@@ -212,9 +240,17 @@ async function invokeSingleKey(
 
   const data = (await response.json()) as {
     choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
+    output_text?: string;
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
   const msg = data.choices?.[0]?.message;
-  return (msg?.content || msg?.reasoning_content || '').trim();
+  return (
+    msg?.content ||
+    msg?.reasoning_content ||
+    data.output_text ||
+    data.candidates?.[0]?.content?.parts?.[0]?.text ||
+    ''
+  ).trim();
 }
 
 export async function callLlm(opts: LlmCallOptions, _settings?: AppSettings): Promise<string> {

@@ -4,12 +4,90 @@ import path from 'node:path';
 import type {
   IntelCategory,
   IntelConfigPublic,
+  IntelConnectorConfigPublic,
   IntelEdgeType,
   IntelReceipt,
+  IntelSourceName,
   MoneyMapEdge,
   MoneyMapNode,
   WatchlistEntity,
 } from '../src/types';
+
+export type IntelConnectorId = Exclude<IntelSourceName, 'manual'>;
+
+export const INTEL_CONNECTOR_IDS: IntelConnectorId[] = [
+  'sec_edgar',
+  'usaspending',
+  'propublica_990',
+  'littlesis',
+  'gleif',
+  'senate_lda',
+  'openfec',
+];
+
+export const INTEL_CONNECTOR_DEFAULTS: Record<
+  IntelConnectorId,
+  {
+    label: string;
+    endpointUrl: string;
+    secondaryUrl?: string;
+    requiresKey: boolean;
+    note: string;
+  }
+> = {
+  sec_edgar: {
+    label: 'SEC EDGAR',
+    endpointUrl: 'https://data.sec.gov/submissions',
+    secondaryUrl: 'https://www.sec.gov/files/company_tickers.json',
+    requiresKey: false,
+    note: 'Submissions base URL (appends /CIK##########.json). Secondary URL is company_tickers.json.',
+  },
+  usaspending: {
+    label: 'USAspending',
+    endpointUrl: 'https://api.usaspending.gov/api/v2/search/spending_by_award/',
+    requiresKey: false,
+    note: 'POST endpoint for federal contracts & grants.',
+  },
+  propublica_990: {
+    label: 'ProPublica Form 990',
+    endpointUrl: 'https://projects.propublica.org/nonprofits/api/v2',
+    requiresKey: false,
+    note: 'Base URL (appends /search.json and /organizations/{ein}.json).',
+  },
+  littlesis: {
+    label: 'LittleSis Power Map',
+    endpointUrl: 'https://littlesis.org/api',
+    requiresKey: false,
+    note: 'Base URL (appends /entities/search and /entities/{id}/relationships). Optional Bearer token.',
+  },
+  gleif: {
+    label: 'GLEIF Corporate LEI',
+    endpointUrl: 'https://api.gleif.org/api/v1/lei-records',
+    requiresKey: false,
+    note: 'LEI records search endpoint (accepts filter[entity.legalName]).',
+  },
+  senate_lda: {
+    label: 'Senate LDA Lobbying',
+    endpointUrl: 'https://lda.senate.gov/api/v1/filings/',
+    requiresKey: false,
+    note: 'LD-1/LD-2 filings endpoint with revolving-door detection.',
+  },
+  openfec: {
+    label: 'OpenFEC Campaign Finance',
+    endpointUrl: 'https://api.open.fec.gov/v1',
+    requiresKey: true,
+    note: 'Base URL (appends /committees/ and /schedules/schedule_b/). Uses DEMO_KEY if blank.',
+  },
+};
+
+export interface StoredIntelConnector {
+  enabled: boolean;
+  endpointUrl: string;
+  secondaryUrl?: string;
+  apiKey: string;
+  authHeader: string;
+  useKeygate: boolean;
+}
 
 export const DATA_DIR = path.resolve(process.env.DATA_DIR || './data');
 export const INTEL_CONFIG_PATH = path.resolve(process.env.INTEL_CONFIG_PATH || path.join(DATA_DIR, 'intel_config.json'));
@@ -22,6 +100,7 @@ interface StoredIntelConfig {
   cacheTtlMinutes: number;
   openFecApiKey: string;
   littleSisApiKey: string;
+  connectors: Record<IntelConnectorId, StoredIntelConnector>;
 }
 
 interface StoredCacheEntry {
@@ -39,11 +118,28 @@ interface StoredEdgesFile {
   discoveredNodes: MoneyMapNode[];
 }
 
+function defaultConnectors(): Record<IntelConnectorId, StoredIntelConnector> {
+  const out = {} as Record<IntelConnectorId, StoredIntelConnector>;
+  for (const id of INTEL_CONNECTOR_IDS) {
+    const d = INTEL_CONNECTOR_DEFAULTS[id];
+    out[id] = {
+      enabled: true,
+      endpointUrl: d.endpointUrl,
+      ...(d.secondaryUrl ? { secondaryUrl: d.secondaryUrl } : {}),
+      apiKey: '',
+      authHeader: '',
+      useKeygate: false,
+    };
+  }
+  return out;
+}
+
 const DEFAULT_CONFIG: StoredIntelConfig = {
   secUserAgent: 'ResearchEngine/1.0 (contact@example.com)',
   cacheTtlMinutes: 360,
   openFecApiKey: '',
   littleSisApiKey: '',
+  connectors: defaultConnectors(),
 };
 
 export function slugifyEntityId(name: string): string {
@@ -85,12 +181,41 @@ function writeJsonAtomic(filePath: string, data: unknown, mode?: number): void {
 // ============================================================
 // CONFIG STORE (OpenFEC key, LittleSis key, SEC UA, Cache TTL)
 // ============================================================
+function cleanConnectorUrl(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const t = raw.trim();
+  if (!t) return fallback;
+  try {
+    const u = new URL(t);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return fallback;
+    return t.replace(/\/+$/, '') === t && !t.endsWith('/') ? t : t;
+  } catch {
+    return fallback;
+  }
+}
+
 export function loadIntelConfig(): StoredIntelConfig {
+  const baseConnectors = defaultConnectors();
   try {
     if (!fs.existsSync(INTEL_CONFIG_PATH)) {
-      return { ...DEFAULT_CONFIG };
+      return { ...DEFAULT_CONFIG, connectors: baseConnectors };
     }
     const raw = JSON.parse(fs.readFileSync(INTEL_CONFIG_PATH, 'utf8')) as Partial<StoredIntelConfig>;
+    for (const id of INTEL_CONNECTOR_IDS) {
+      const def = INTEL_CONNECTOR_DEFAULTS[id];
+      const saved = raw.connectors?.[id];
+      if (!saved) continue;
+      baseConnectors[id] = {
+        enabled: typeof saved.enabled === 'boolean' ? saved.enabled : true,
+        endpointUrl: cleanConnectorUrl(saved.endpointUrl, def.endpointUrl),
+        ...(def.secondaryUrl
+          ? { secondaryUrl: cleanConnectorUrl(saved.secondaryUrl, def.secondaryUrl) }
+          : {}),
+        apiKey: typeof saved.apiKey === 'string' ? saved.apiKey.trim() : '',
+        authHeader: typeof saved.authHeader === 'string' ? saved.authHeader.trim().slice(0, 80) : '',
+        useKeygate: Boolean(saved.useKeygate),
+      };
+    }
     return {
       secUserAgent:
         typeof raw.secUserAgent === 'string' && raw.secUserAgent.trim()
@@ -102,14 +227,29 @@ export function loadIntelConfig(): StoredIntelConfig {
           : DEFAULT_CONFIG.cacheTtlMinutes,
       openFecApiKey: typeof raw.openFecApiKey === 'string' ? raw.openFecApiKey.trim() : '',
       littleSisApiKey: typeof raw.littleSisApiKey === 'string' ? raw.littleSisApiKey.trim() : '',
+      connectors: baseConnectors,
     };
   } catch {
-    return { ...DEFAULT_CONFIG };
+    return { ...DEFAULT_CONFIG, connectors: baseConnectors };
   }
+}
+
+export function getConnectorRuntimeConfig(id: IntelConnectorId): StoredIntelConnector {
+  const cfg = loadIntelConfig();
+  const c = cfg.connectors[id];
+  if (id === 'openfec' && !c.apiKey && cfg.openFecApiKey) {
+    return { ...c, apiKey: cfg.openFecApiKey };
+  }
+  if (id === 'littlesis' && !c.apiKey && cfg.littleSisApiKey) {
+    return { ...c, apiKey: cfg.littleSisApiKey };
+  }
+  return c;
 }
 
 export function getEffectiveOpenFecKey(): { key: string; isDemo: boolean } {
   const cfg = loadIntelConfig();
+  const connKey = cfg.connectors.openfec?.apiKey?.trim();
+  if (connKey) return { key: connKey, isDemo: false };
   if (cfg.openFecApiKey) return { key: cfg.openFecApiKey, isDemo: false };
   const envKey = process.env.OPENFEC_API_KEY?.trim();
   if (envKey) return { key: envKey, isDemo: false };
@@ -118,6 +258,8 @@ export function getEffectiveOpenFecKey(): { key: string; isDemo: boolean } {
 
 export function getEffectiveLittleSisKey(): string {
   const cfg = loadIntelConfig();
+  const connKey = cfg.connectors.littlesis?.apiKey?.trim();
+  if (connKey) return connKey;
   if (cfg.littleSisApiKey) return cfg.littleSisApiKey;
   return process.env.LITTLESIS_API_KEY?.trim() || '';
 }
@@ -126,9 +268,39 @@ export function getPublicIntelConfig(): IntelConfigPublic {
   const cfg = loadIntelConfig();
   const envFec = process.env.OPENFEC_API_KEY?.trim() || '';
   const envLs = process.env.LITTLESIS_API_KEY?.trim() || '';
-  const effectiveFec = cfg.openFecApiKey || envFec;
-  const effectiveLs = cfg.littleSisApiKey || envLs;
+  const effectiveFec = cfg.connectors.openfec?.apiKey || cfg.openFecApiKey || envFec;
+  const effectiveLs = cfg.connectors.littlesis?.apiKey || cfg.littleSisApiKey || envLs;
   const cache = loadCacheFile();
+
+  const connectors: IntelConnectorConfigPublic[] = INTEL_CONNECTOR_IDS.map((id) => {
+    const def = INTEL_CONNECTOR_DEFAULTS[id];
+    const c = cfg.connectors[id];
+    const effectiveKey =
+      c.apiKey ||
+      (id === 'openfec' ? cfg.openFecApiKey || envFec : id === 'littlesis' ? cfg.littleSisApiKey || envLs : '');
+    return {
+      id,
+      label: def.label,
+      enabled: c.enabled,
+      endpointUrl: c.endpointUrl,
+      defaultEndpointUrl: def.endpointUrl,
+      ...(def.secondaryUrl
+        ? { secondaryUrl: c.secondaryUrl || def.secondaryUrl, defaultSecondaryUrl: def.secondaryUrl }
+        : {}),
+      hasApiKey: Boolean(effectiveKey),
+      maskedKey: effectiveKey
+        ? maskSecret(effectiveKey)
+        : c.useKeygate
+        ? '(Keygate)'
+        : id === 'openfec'
+        ? 'DEMO_KEY'
+        : '(none)',
+      authHeader: c.authHeader || '',
+      useKeygate: Boolean(c.useKeygate),
+      requiresKey: def.requiresKey,
+      note: def.note,
+    };
+  });
 
   return {
     configPath: INTEL_CONFIG_PATH,
@@ -148,6 +320,7 @@ export function getPublicIntelConfig(): IntelConfigPublic {
       maskedKey: effectiveLs ? maskSecret(effectiveLs) : '(public / none)',
       envConfigured: Boolean(envLs),
     },
+    connectors,
     cacheEntries: Object.keys(cache.entries).length,
   };
 }
@@ -157,8 +330,58 @@ export function updateIntelConfig(patch: {
   cacheTtlMinutes?: number;
   openFecApiKey?: string | null;
   littleSisApiKey?: string | null;
+  connectors?: Partial<
+    Record<
+      IntelConnectorId,
+      Partial<{
+        enabled: boolean;
+        endpointUrl: string;
+        secondaryUrl: string;
+        apiKey: string | null;
+        authHeader: string;
+        useKeygate: boolean;
+      }>
+    >
+  >;
 }): IntelConfigPublic {
   const current = loadIntelConfig();
+  const nextConnectors = { ...current.connectors };
+
+  if (patch.connectors && typeof patch.connectors === 'object') {
+    for (const id of INTEL_CONNECTOR_IDS) {
+      const p = patch.connectors[id];
+      if (!p) continue;
+      const def = INTEL_CONNECTOR_DEFAULTS[id];
+      const cur = nextConnectors[id];
+      nextConnectors[id] = {
+        enabled: typeof p.enabled === 'boolean' ? p.enabled : cur.enabled,
+        endpointUrl:
+          typeof p.endpointUrl === 'string'
+            ? cleanConnectorUrl(p.endpointUrl, def.endpointUrl)
+            : cur.endpointUrl,
+        ...(def.secondaryUrl
+          ? {
+              secondaryUrl:
+                typeof p.secondaryUrl === 'string'
+                  ? cleanConnectorUrl(p.secondaryUrl, def.secondaryUrl)
+                  : cur.secondaryUrl || def.secondaryUrl,
+            }
+          : {}),
+        apiKey:
+          p.apiKey === null
+            ? ''
+            : typeof p.apiKey === 'string' && p.apiKey.trim()
+            ? p.apiKey.trim().slice(0, 512)
+            : cur.apiKey,
+        authHeader:
+          typeof p.authHeader === 'string'
+            ? p.authHeader.trim().slice(0, 80)
+            : cur.authHeader,
+        useKeygate: typeof p.useKeygate === 'boolean' ? p.useKeygate : cur.useKeygate,
+      };
+    }
+  }
+
   const next: StoredIntelConfig = {
     secUserAgent:
       typeof patch.secUserAgent === 'string' && patch.secUserAgent.trim()
@@ -172,15 +395,18 @@ export function updateIntelConfig(patch: {
       patch.openFecApiKey === null
         ? ''
         : typeof patch.openFecApiKey === 'string'
-        ? patch.openFecApiKey.trim().slice(0, 200)
+        ? patch.openFecApiKey.trim().slice(0, 512)
         : current.openFecApiKey,
     littleSisApiKey:
       patch.littleSisApiKey === null
         ? ''
         : typeof patch.littleSisApiKey === 'string'
-        ? patch.littleSisApiKey.trim().slice(0, 200)
+        ? patch.littleSisApiKey.trim().slice(0, 512)
         : current.littleSisApiKey,
+    connectors: nextConnectors,
   };
+  if (patch.openFecApiKey === null) next.connectors.openfec.apiKey = '';
+  if (patch.littleSisApiKey === null) next.connectors.littlesis.apiKey = '';
   writeJsonAtomic(INTEL_CONFIG_PATH, next, 0o600);
   return getPublicIntelConfig();
 }

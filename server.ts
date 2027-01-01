@@ -39,6 +39,12 @@ import {
 } from './server/agents';
 import { GLOBAL_HUBS, lookupHub } from './server/airports';
 import {
+  getPublicGatewayConfig,
+  revealGatewayApiKey,
+  testGatewayConnection,
+  updateGatewayConfig,
+} from './server/gatewayConfig';
+import {
   addLlmKey,
   clearLlmKeyCooldown,
   deleteLlmKey,
@@ -91,6 +97,7 @@ import {
   fetchAllNewsArticles,
   fetchFeedArticles,
   getPublicNewsConfig,
+  loadNewsConfig,
   reorderNewsFeeds,
   revealNewsFeedKey,
   updateNewsFeed,
@@ -466,6 +473,8 @@ app.post('/api/llm/config/keys', (req: Request, res: Response) => {
       apiKey: String(b.apiKey ?? ''),
       model: typeof b.model === 'string' ? b.model : undefined,
       baseUrl: typeof b.baseUrl === 'string' ? b.baseUrl : undefined,
+      useKeygate: Boolean(b.useKeygate),
+      authHeader: typeof b.authHeader === 'string' ? b.authHeader : undefined,
       cooldownOverrideSec:
         b.cooldownOverrideSec === null || b.cooldownOverrideSec === '' || b.cooldownOverrideSec === undefined
           ? null
@@ -1482,6 +1491,8 @@ app.patch('/api/search/config/:provider', (req: Request, res: Response) => {
     updateProviderMeta(provider, {
       enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
       baseUrl: typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined,
+      useKeygate: typeof req.body?.useKeygate === 'boolean' ? req.body.useKeygate : undefined,
+      authHeader: typeof req.body?.authHeader === 'string' ? req.body.authHeader : undefined,
     })
   );
 });
@@ -1496,6 +1507,9 @@ app.post('/api/search/config/:provider/keys', (req: Request, res: Response) => {
     const config = addSearchKey(provider, {
       label: req.body?.label,
       apiKey: String(req.body?.apiKey ?? ''),
+      baseUrl: typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined,
+      useKeygate: Boolean(req.body?.useKeygate),
+      authHeader: typeof req.body?.authHeader === 'string' ? req.body.authHeader : undefined,
     });
     res.status(201).json(config);
   } catch (err) {
@@ -1514,6 +1528,9 @@ app.patch('/api/search/config/:provider/keys/:keyId', (req: Request, res: Respon
       label: typeof req.body?.label === 'string' ? req.body.label : undefined,
       enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
       apiKey: typeof req.body?.apiKey === 'string' ? req.body.apiKey : undefined,
+      baseUrl: typeof req.body?.baseUrl === 'string' ? req.body.baseUrl : undefined,
+      useKeygate: typeof req.body?.useKeygate === 'boolean' ? req.body.useKeygate : undefined,
+      authHeader: typeof req.body?.authHeader === 'string' ? req.body.authHeader : undefined,
       cooldownOverrideSec:
         req.body?.cooldownOverrideSec === null || req.body?.cooldownOverrideSec === '' || req.body?.cooldownOverrideSec === undefined
           ? req.body?.cooldownOverrideSec === undefined
@@ -1701,6 +1718,79 @@ app.get('/api/intel/presets', (_req: Request, res: Response) => {
   });
 });
 
+// ============================================================
+// KEYGATE / UNIFIED API GATEWAY CONFIG
+// ============================================================
+app.get('/api/gateway/config', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getPublicGatewayConfig());
+});
+
+app.patch('/api/gateway/config', (req: Request, res: Response) => {
+  try {
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    const updated = updateGatewayConfig({
+      ...(typeof b.enabled === 'boolean' ? { enabled: b.enabled } : {}),
+      ...(typeof b.baseUrl === 'string' ? { baseUrl: b.baseUrl } : {}),
+      ...(b.apiKey === null || typeof b.apiKey === 'string' ? { apiKey: b.apiKey as string | null } : {}),
+      ...(typeof b.authHeader === 'string' ? { authHeader: b.authHeader } : {}),
+      ...(typeof b.authPrefix === 'string' ? { authPrefix: b.authPrefix } : {}),
+      ...(typeof b.queryParamKey === 'string' ? { queryParamKey: b.queryParamKey } : {}),
+      ...(typeof b.allowPrivateHost === 'boolean' ? { allowPrivateHost: b.allowPrivateHost } : {}),
+    });
+    res.json(updated);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid gateway config.' });
+  }
+});
+
+app.post('/api/gateway/reveal', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ apiKey: revealGatewayApiKey() });
+});
+
+app.post('/api/gateway/test', async (req: Request, res: Response) => {
+  const testPath = typeof req.body?.testPath === 'string' ? req.body.testPath : '';
+  const result = await testGatewayConnection(testPath);
+  res.status(result.ok ? 200 : 502).json(result);
+});
+
+app.post('/api/gateway/route-all', (req: Request, res: Response) => {
+  const useKeygate = typeof req.body?.useKeygate === 'boolean' ? req.body.useKeygate : true;
+  const applyBaseUrl = Boolean(req.body?.applyBaseUrl);
+  const gw = getPublicGatewayConfig();
+  const base = gw.baseUrl.replace(/\/+$/, '');
+
+  // Enable/disable Use Keygate on all Search providers
+  for (const provId of SEARCH_PROVIDER_ORDER) {
+    updateProviderMeta(provId, { useKeygate });
+  }
+  // Enable/disable Use Keygate on all 7 Intel connectors
+  const intelIds = ['sec_edgar', 'usaspending', 'propublica_990', 'littlesis', 'gleif', 'senate_lda', 'openfec'] as const;
+  const connectorsPatch: Record<string, { useKeygate: boolean }> = {};
+  for (const id of intelIds) connectorsPatch[id] = { useKeygate };
+  updateIntelConfig({ connectors: connectorsPatch });
+
+  // Enable/disable Use Keygate on all existing LLM keys (and optionally point baseUrl to Keygate)
+  const llmCfg = loadLlmConfig();
+  for (const k of llmCfg.keys) {
+    updateLlmKey(k.id, {
+      useKeygate,
+      ...(applyBaseUrl && base ? { baseUrl: base } : {}),
+    });
+  }
+
+  // Enable/disable Use Keygate on News feeds (non-public APIs)
+  const newsCfg = loadNewsConfig();
+  for (const f of newsCfg.feeds) {
+    if (f.type === 'newsapi_org' || f.type === 'thenewsapi' || f.type === 'custom_json') {
+      updateNewsFeed(f.id, { useKeygate } as Parameters<typeof updateNewsFeed>[1]);
+    }
+  }
+
+  res.json({ ok: true, useKeygate, applyBaseUrl, baseUrl: base });
+});
+
 app.get('/api/intel/config', (_req: Request, res: Response) => {
   res.json(getPublicIntelConfig());
 });
@@ -1715,6 +1805,9 @@ app.patch('/api/intel/config', (req: Request, res: Response) => {
       : {}),
     ...(b.littleSisApiKey === null || typeof b.littleSisApiKey === 'string'
       ? { littleSisApiKey: b.littleSisApiKey as string | null }
+      : {}),
+    ...(b.connectors && typeof b.connectors === 'object'
+      ? { connectors: b.connectors as Parameters<typeof updateIntelConfig>[0]['connectors'] }
       : {}),
   });
   res.json(updated);

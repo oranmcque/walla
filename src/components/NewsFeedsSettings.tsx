@@ -65,6 +65,8 @@ export function NewsFeedsSettings({ onNotice, onError, onConfigChanged }: NewsFe
   const [newType, setNewType] = useState<NewsFeedType>('rss');
   const [newUrl, setNewUrl] = useState('');
   const [newKey, setNewKey] = useState('');
+  const [newUseKeygate, setNewUseKeygate] = useState(false);
+  const [newAuthHeader, setNewAuthHeader] = useState('');
   const [newQuery, setNewQuery] = useState('');
   const [newCategory, setNewCategory] = useState('world');
   const [newCountry, setNewCountry] = useState('us');
@@ -80,11 +82,14 @@ export function NewsFeedsSettings({ onNotice, onError, onConfigChanged }: NewsFe
       {
         name: string;
         endpointUrl: string;
+        useKeygate: boolean;
+        authHeader: string;
         query: string;
         category: string;
         country: string;
         language: string;
         newApiKey: string;
+        clearApiKey: boolean;
       }
     >
   >({});
@@ -155,6 +160,8 @@ export function NewsFeedsSettings({ onNotice, onError, onConfigChanged }: NewsFe
           type: newType,
           endpointUrl: newUrl.trim(),
           apiKey: newKey.trim(),
+          useKeygate: newUseKeygate,
+          authHeader: newAuthHeader.trim(),
           query: newQuery.trim(),
           category: newCategory,
           country: newCountry.trim(),
@@ -178,6 +185,8 @@ export function NewsFeedsSettings({ onNotice, onError, onConfigChanged }: NewsFe
       setNewName('');
       setNewUrl('');
       setNewKey('');
+      setNewUseKeygate(false);
+      setNewAuthHeader('');
       setNewQuery('');
       setShowAdd(false);
     }
@@ -245,11 +254,14 @@ export function NewsFeedsSettings({ onNotice, onError, onConfigChanged }: NewsFe
         [f.id]: {
           name: f.name,
           endpointUrl: f.endpointUrl,
+          useKeygate: Boolean(f.useKeygate),
+          authHeader: f.authHeader || '',
           query: f.query,
           category: f.category,
           country: f.country,
           language: f.language,
           newApiKey: '',
+          clearApiKey: false,
         },
       }));
     }
@@ -331,32 +343,61 @@ export function NewsFeedsSettings({ onNotice, onError, onConfigChanged }: NewsFe
               />
             </div>
 
-            {(newType === 'rss' || newType === 'custom_json') && (
-              <div className="md:col-span-8">
-                <label className="block text-[11px] text-slate-400 mb-1">Feed URL (http / https)</label>
-                <input
-                  type="url"
-                  value={newUrl}
-                  onChange={(e) => setNewUrl(e.target.value)}
-                  placeholder="https://example.com/rss.xml"
-                  className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 font-mono-tabular text-slate-100"
-                />
-              </div>
-            )}
+            <div className="md:col-span-6">
+              <label className="block text-[11px] text-slate-400 mb-1">
+                Endpoint URL (http / https — supports custom or Keygate route)
+              </label>
+              <input
+                type="url"
+                value={newUrl}
+                onChange={(e) => setNewUrl(e.target.value)}
+                placeholder={
+                  newType === 'newsapi_org'
+                    ? 'https://newsapi.org/v2/top-headlines'
+                    : newType === 'thenewsapi'
+                    ? 'https://api.thenewsapi.com/v1/news/top'
+                    : 'https://example.com/rss.xml or http://62.171.135.244:7000/...'
+                }
+                className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 font-mono-tabular text-slate-100"
+              />
+            </div>
 
-            {newType !== 'rss' && (
-              <div className={newType === 'custom_json' ? 'md:col-span-4' : 'md:col-span-6'}>
-                <label className="block text-[11px] text-slate-400 mb-1">API Key / Token</label>
+            <div className="md:col-span-3">
+              <label className="block text-[11px] text-slate-400 mb-1">
+                API Key {newType === 'rss' || newUseKeygate ? '(optional)' : ''}
+              </label>
+              <input
+                type="password"
+                autoComplete="off"
+                value={newKey}
+                onChange={(e) => setNewKey(e.target.value)}
+                placeholder={newUseKeygate ? 'Blank uses Keygate' : 'Paste API key...'}
+                className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 font-mono-tabular text-slate-100"
+              />
+            </div>
+
+            <div className="md:col-span-3">
+              <label className="block text-[11px] text-slate-400 mb-1">Auth Header (optional)</label>
+              <input
+                type="text"
+                value={newAuthHeader}
+                onChange={(e) => setNewAuthHeader(e.target.value)}
+                placeholder="Authorization / X-Api-Key"
+                className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 font-mono-tabular text-slate-100"
+              />
+            </div>
+
+            <div className="md:col-span-6 flex items-center pt-1">
+              <label className="inline-flex items-center gap-2 text-[11px] text-amber-200 cursor-pointer">
                 <input
-                  type="password"
-                  autoComplete="off"
-                  value={newKey}
-                  onChange={(e) => setNewKey(e.target.value)}
-                  placeholder="Paste API key..."
-                  className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 font-mono-tabular text-slate-100"
+                  type="checkbox"
+                  checked={newUseKeygate}
+                  onChange={(e) => setNewUseKeygate(e.target.checked)}
+                  className="accent-amber-400"
                 />
-              </div>
-            )}
+                Use Keygate master key &amp; auth header
+              </label>
+            </div>
 
             <div className="md:col-span-3">
               <label className="block text-[11px] text-slate-400 mb-1">Category</label>
@@ -495,6 +536,11 @@ export function NewsFeedsSettings({ onNotice, onError, onConfigChanged }: NewsFe
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-semibold text-slate-100">{f.name}</span>
                         <span className="font-mono-tabular text-[11px] text-slate-500">{FEED_TYPE_LABELS[f.type]}</span>
+                        {f.useKeygate && (
+                          <span className="font-mono-tabular text-[10px] text-amber-300">
+                            · Keygate
+                          </span>
+                        )}
                         <span className={`font-mono-tabular text-[11px] ${statusColor(f.status)}`}>
                           · {f.status}
                         </span>
@@ -511,7 +557,7 @@ export function NewsFeedsSettings({ onNotice, onError, onConfigChanged }: NewsFe
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {f.type !== 'rss' && (
+                    {(f.type !== 'rss' || f.hasKey) && (
                       <button
                         type="button"
                         onClick={() => void handleReveal(f.id)}
@@ -661,52 +707,116 @@ export function NewsFeedsSettings({ onNotice, onError, onConfigChanged }: NewsFe
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
                     <div className="md:col-span-6">
-                      <label className="block text-[10px] text-slate-500 mb-1">Endpoint URL</label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[10px] text-slate-500">Endpoint URL (custom / Keygate supported)</label>
+                        {f.defaultEndpointUrl && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDrafts((p) => ({
+                                ...p,
+                                [f.id]: { ...draft, endpointUrl: f.defaultEndpointUrl || '' },
+                              }))
+                            }
+                            className="text-[10px] text-cyan-400/80 hover:text-cyan-300"
+                          >
+                            Default URL
+                          </button>
+                        )}
+                      </div>
                       <input
                         value={draft.endpointUrl}
                         onChange={(e) => setDrafts((p) => ({ ...p, [f.id]: { ...draft, endpointUrl: e.target.value } }))}
+                        placeholder={f.defaultEndpointUrl || 'https://...'}
                         className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 font-mono-tabular text-slate-100"
                       />
                     </div>
-                    {f.type !== 'rss' && (
-                      <div className="md:col-span-4">
-                        <label className="block text-[10px] text-slate-500 mb-1">Replace API Key</label>
-                        <input
-                          type="password"
-                          autoComplete="off"
-                          value={draft.newApiKey}
-                          onChange={(e) => setDrafts((p) => ({ ...p, [f.id]: { ...draft, newApiKey: e.target.value } }))}
-                          placeholder="Leave blank to keep"
-                          className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 font-mono-tabular text-slate-100"
-                        />
-                      </div>
-                    )}
-                    <div className={f.type !== 'rss' ? 'md:col-span-2 flex justify-end' : 'md:col-span-6 flex justify-end'}>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const patch: Record<string, unknown> = {
-                            name: draft.name,
-                            query: draft.query,
-                            category: draft.category,
-                            country: draft.country,
-                            language: draft.language,
-                            endpointUrl: draft.endpointUrl,
-                          };
-                          if (draft.newApiKey.trim()) patch.apiKey = draft.newApiKey.trim();
-                          await patchFeed(f.id, patch);
-                          setDrafts((p) => ({ ...p, [f.id]: { ...draft, newApiKey: '' } }));
-                          setRevealedKeys((p) => {
-                            const next = { ...p };
-                            delete next[f.id];
-                            return next;
-                          });
-                        }}
-                        className="px-3 py-1.5 rounded bg-cyan-500/20 border border-cyan-400/60 hover:bg-cyan-500/30 font-semibold text-cyan-200"
-                      >
-                        Save Details
-                      </button>
+                    <div className="md:col-span-3">
+                      <label className="block text-[10px] text-slate-500 mb-1">Auth Header (optional)</label>
+                      <input
+                        value={draft.authHeader}
+                        onChange={(e) => setDrafts((p) => ({ ...p, [f.id]: { ...draft, authHeader: e.target.value } }))}
+                        placeholder="Authorization / X-Api-Key"
+                        className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 font-mono-tabular text-slate-100"
+                      />
                     </div>
+                    <div className="md:col-span-3">
+                      <label className="block text-[10px] text-slate-500 mb-1">Replace API Key (optional)</label>
+                      <input
+                        type="password"
+                        autoComplete="off"
+                        value={draft.newApiKey}
+                        onChange={(e) =>
+                          setDrafts((p) => ({
+                            ...p,
+                            [f.id]: { ...draft, newApiKey: e.target.value, clearApiKey: false },
+                          }))
+                        }
+                        placeholder={draft.clearApiKey ? 'Will clear key on save' : 'Leave blank to keep'}
+                        className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 font-mono-tabular text-slate-100"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={draft.useKeygate}
+                          onChange={(e) =>
+                            setDrafts((p) => ({ ...p, [f.id]: { ...draft, useKeygate: e.target.checked } }))
+                          }
+                          className="accent-amber-400"
+                        />
+                        Use Keygate master key
+                      </label>
+                      {f.hasKey && (
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-red-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={draft.clearApiKey}
+                            onChange={(e) =>
+                              setDrafts((p) => ({
+                                ...p,
+                                [f.id]: { ...draft, clearApiKey: e.target.checked, newApiKey: '' },
+                              }))
+                            }
+                            className="accent-red-400"
+                          />
+                          Clear stored API key
+                        </label>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const patch: Record<string, unknown> = {
+                          name: draft.name,
+                          query: draft.query,
+                          category: draft.category,
+                          country: draft.country,
+                          language: draft.language,
+                          endpointUrl: draft.endpointUrl.trim(),
+                          useKeygate: draft.useKeygate,
+                          authHeader: draft.authHeader.trim(),
+                        };
+                        if (draft.clearApiKey) patch.apiKey = '';
+                        else if (draft.newApiKey.trim()) patch.apiKey = draft.newApiKey.trim();
+                        await patchFeed(f.id, patch);
+                        setDrafts((p) => ({
+                          ...p,
+                          [f.id]: { ...draft, newApiKey: '', clearApiKey: false },
+                        }));
+                        setRevealedKeys((p) => {
+                          const next = { ...p };
+                          delete next[f.id];
+                          return next;
+                        });
+                      }}
+                      className="px-3 py-1.5 rounded bg-cyan-500/20 border border-cyan-400/60 hover:bg-cyan-500/30 font-semibold text-cyan-200"
+                    >
+                      Save Details
+                    </button>
                   </div>
                 </div>
               )}

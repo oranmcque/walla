@@ -11,6 +11,7 @@ import type {
   WebSearchResponse,
   WebSearchResult,
 } from '../src/types';
+import { applyAuthCredentials, getEffectiveGatewayKey, loadGatewayConfig } from './gatewayConfig';
 import { assertSafeUrl, safeFetch } from './urlSafety';
 
 export const SEARCH_KEYS_PATH = path.resolve(process.env.SEARCH_KEYS_PATH || './data/search_keys.json');
@@ -26,37 +27,50 @@ export const SEARCH_PROVIDER_ORDER: SearchProviderId[] = [
 
 const PROVIDER_META: Record<
   SearchProviderId,
-  { label: string; description: string; envVar: string; requiresBaseUrl?: boolean; keyOptional?: boolean }
+  {
+    label: string;
+    description: string;
+    envVar: string;
+    defaultBaseUrl: string;
+    requiresBaseUrl?: boolean;
+    keyOptional?: boolean;
+  }
 > = {
   tavily: {
     label: 'Tavily',
     description: 'AI-native search with clean extracted snippets.',
     envVar: 'TAVILY_API_KEY',
+    defaultBaseUrl: 'https://api.tavily.com/search',
   },
   brave: {
     label: 'Brave Search',
     description: 'Independent web index with privacy-focused results.',
     envVar: 'BRAVE_API_KEY',
+    defaultBaseUrl: 'https://api.search.brave.com/res/v1/web/search',
   },
   serper: {
     label: 'Serper (Google)',
     description: 'Fast Google SERP JSON results.',
     envVar: 'SERPER_API_KEY',
+    defaultBaseUrl: 'https://google.serper.dev/search',
   },
   exa: {
     label: 'Exa',
     description: 'Semantic neural web search and highlights.',
     envVar: 'EXA_API_KEY',
+    defaultBaseUrl: 'https://api.exa.ai/search',
   },
   perplexity: {
     label: 'Perplexity Sonar',
     description: 'Live grounded synthesis returning cited sources.',
     envVar: 'PERPLEXITY_API_KEY',
+    defaultBaseUrl: 'https://api.perplexity.ai/chat/completions',
   },
   searxng: {
     label: 'SearXNG (Self-Hosted)',
     description: 'Custom SearXNG instance JSON API (optional key header).',
     envVar: 'SEARXNG_BASE_URL / SEARXNG_API_KEY',
+    defaultBaseUrl: '',
     requiresBaseUrl: true,
     keyOptional: true,
   },
@@ -73,6 +87,9 @@ interface StoredKeyRecord {
   id: string;
   label: string;
   apiKey: string;
+  baseUrl?: string;
+  useKeygate?: boolean;
+  authHeader?: string;
   enabled: boolean;
   priority: number;
   cooldownOverrideSec?: number | null;
@@ -94,6 +111,8 @@ interface StoredSearchConfig {
     {
       enabled: boolean;
       baseUrl?: string;
+      useKeygate?: boolean;
+      authHeader?: string;
       keys: StoredKeyRecord[];
     }
   >;
@@ -109,14 +128,16 @@ function getDefaultSearchConfig(): StoredSearchConfig {
     providerOrder: [...SEARCH_PROVIDER_ORDER],
     tuning: { ...DEFAULT_SEARCH_TUNING },
     providers: {
-      tavily: { enabled: true, keys: [] },
-      brave: { enabled: true, keys: [] },
-      serper: { enabled: true, keys: [] },
-      exa: { enabled: true, keys: [] },
-      perplexity: { enabled: true, keys: [] },
+      tavily: { enabled: true, baseUrl: PROVIDER_META.tavily.defaultBaseUrl, useKeygate: false, authHeader: '', keys: [] },
+      brave: { enabled: true, baseUrl: PROVIDER_META.brave.defaultBaseUrl, useKeygate: false, authHeader: '', keys: [] },
+      serper: { enabled: true, baseUrl: PROVIDER_META.serper.defaultBaseUrl, useKeygate: false, authHeader: '', keys: [] },
+      exa: { enabled: true, baseUrl: PROVIDER_META.exa.defaultBaseUrl, useKeygate: false, authHeader: '', keys: [] },
+      perplexity: { enabled: true, baseUrl: PROVIDER_META.perplexity.defaultBaseUrl, useKeygate: false, authHeader: '', keys: [] },
       searxng: {
         enabled: Boolean(process.env.SEARXNG_BASE_URL?.trim()),
         baseUrl: process.env.SEARXNG_BASE_URL?.trim() || '',
+        useKeygate: false,
+        authHeader: '',
         keys: [],
       },
     },
@@ -163,7 +184,12 @@ function loadConfig(): StoredSearchConfig {
       if (!p) continue;
       providers[id] = {
         enabled: typeof p.enabled === 'boolean' ? p.enabled : defaults.providers[id].enabled,
-        baseUrl: typeof p.baseUrl === 'string' ? p.baseUrl : defaults.providers[id].baseUrl,
+        baseUrl:
+          typeof p.baseUrl === 'string' && p.baseUrl.trim()
+            ? p.baseUrl.trim()
+            : defaults.providers[id].baseUrl,
+        useKeygate: Boolean(p.useKeygate),
+        authHeader: typeof p.authHeader === 'string' ? p.authHeader.trim().slice(0, 80) : '',
         keys: Array.isArray(p.keys)
           ? p.keys
               .filter((k) => k && typeof k.id === 'string')
@@ -173,6 +199,9 @@ function loadConfig(): StoredSearchConfig {
                   id: k.id,
                   label: String(k.label || `Key ${idx + 1}`).slice(0, 64),
                   apiKey: String(k.apiKey || ''),
+                  baseUrl: typeof k.baseUrl === 'string' ? k.baseUrl.trim() : '',
+                  useKeygate: Boolean(k.useKeygate),
+                  authHeader: typeof k.authHeader === 'string' ? k.authHeader.trim().slice(0, 80) : '',
                   enabled: typeof k.enabled === 'boolean' ? k.enabled : true,
                   priority: Number.isFinite(Number(k.priority)) ? Number(k.priority) : idx,
                   cooldownOverrideSec:
@@ -257,6 +286,9 @@ export function getPublicSearchConfig(): SearchConfigPublic {
           hasKey: Boolean(k.apiKey.trim()),
           enabled: k.enabled,
           priority: idx,
+          baseUrl: k.baseUrl || '',
+          useKeygate: Boolean(k.useKeygate),
+          authHeader: k.authHeader || '',
           cooldownOverrideSec: k.cooldownOverrideSec ?? null,
           lastStatus: k.lastStatus,
           lastError: k.lastError,
@@ -277,7 +309,10 @@ export function getPublicSearchConfig(): SearchConfigPublic {
       requiresBaseUrl: meta.requiresBaseUrl,
       keyOptional: meta.keyOptional,
       enabled: p.enabled,
-      baseUrl: p.baseUrl || '',
+      baseUrl: p.baseUrl || meta.defaultBaseUrl,
+      defaultBaseUrl: meta.defaultBaseUrl,
+      useKeygate: Boolean(p.useKeygate),
+      authHeader: p.authHeader || '',
       keys,
     };
   }
@@ -308,15 +343,17 @@ export function updateSearchTuning(patch: Partial<SearchTuningSettings>): Search
 
 export function updateProviderMeta(
   providerId: SearchProviderId,
-  patch: { enabled?: boolean; baseUrl?: string }
+  patch: { enabled?: boolean; baseUrl?: string; useKeygate?: boolean; authHeader?: string }
 ): SearchConfigPublic {
   const cfg = loadConfig();
   const p = cfg.providers[providerId];
   if (typeof patch.enabled === 'boolean') p.enabled = patch.enabled;
-  if (typeof patch.baseUrl === 'string' && providerId === 'searxng') {
+  if (typeof patch.useKeygate === 'boolean') p.useKeygate = patch.useKeygate;
+  if (typeof patch.authHeader === 'string') p.authHeader = patch.authHeader.trim().slice(0, 80);
+  if (typeof patch.baseUrl === 'string') {
     const trimmed = patch.baseUrl.trim();
     if (!trimmed) {
-      p.baseUrl = '';
+      p.baseUrl = PROVIDER_META[providerId].defaultBaseUrl;
     } else {
       try {
         const parsed = new URL(trimmed);
@@ -345,19 +382,30 @@ export function reorderProviders(order: SearchProviderId[]): SearchConfigPublic 
 
 export function addSearchKey(
   providerId: SearchProviderId,
-  input: { label?: string; apiKey: string; cooldownOverrideSec?: number | null }
+  input: {
+    label?: string;
+    apiKey: string;
+    baseUrl?: string;
+    useKeygate?: boolean;
+    authHeader?: string;
+    cooldownOverrideSec?: number | null;
+  }
 ): SearchConfigPublic {
   const cfg = loadConfig();
   const p = cfg.providers[providerId];
   const apiKey = String(input.apiKey ?? '').trim();
-  if (!PROVIDER_META[providerId].keyOptional && !apiKey) {
-    throw new Error('API key value is required.');
+  const useKeygate = Boolean(input.useKeygate || p.useKeygate);
+  if (!PROVIDER_META[providerId].keyOptional && !apiKey && !useKeygate) {
+    throw new Error('API key value is required (or enable Use Keygate).');
   }
   const label = String(input.label ?? '').trim() || `${PROVIDER_META[providerId].label} Key ${p.keys.length + 1}`;
   p.keys.push({
     id: `sk-${crypto.randomUUID().slice(0, 8)}`,
     label: label.slice(0, 64),
     apiKey,
+    baseUrl: typeof input.baseUrl === 'string' ? input.baseUrl.trim() : '',
+    useKeygate: Boolean(input.useKeygate),
+    authHeader: typeof input.authHeader === 'string' ? input.authHeader.trim().slice(0, 80) : '',
     enabled: true,
     priority: p.keys.length,
     cooldownOverrideSec:
@@ -377,7 +425,15 @@ export function addSearchKey(
 export function updateSearchKey(
   providerId: SearchProviderId,
   keyId: string,
-  patch: { label?: string; enabled?: boolean; apiKey?: string; cooldownOverrideSec?: number | null }
+  patch: {
+    label?: string;
+    enabled?: boolean;
+    apiKey?: string;
+    baseUrl?: string;
+    useKeygate?: boolean;
+    authHeader?: string;
+    cooldownOverrideSec?: number | null;
+  }
 ): SearchConfigPublic {
   const cfg = loadConfig();
   const p = cfg.providers[providerId];
@@ -389,6 +445,21 @@ export function updateSearchKey(
   if (typeof patch.enabled === 'boolean') {
     target.enabled = patch.enabled;
   }
+  if (typeof patch.baseUrl === 'string') {
+    const trimmed = patch.baseUrl.trim();
+    if (!trimmed) {
+      target.baseUrl = '';
+    } else {
+      try {
+        const u = new URL(trimmed);
+        if (u.protocol === 'http:' || u.protocol === 'https:') target.baseUrl = trimmed.replace(/\/+$/, '');
+      } catch {
+        // Ignore invalid override
+      }
+    }
+  }
+  if (typeof patch.useKeygate === 'boolean') target.useKeygate = patch.useKeygate;
+  if (typeof patch.authHeader === 'string') target.authHeader = patch.authHeader.trim().slice(0, 80);
   if (patch.cooldownOverrideSec !== undefined) {
     target.cooldownOverrideSec =
       patch.cooldownOverrideSec === null || Number(patch.cooldownOverrideSec) <= 0
@@ -470,25 +541,41 @@ async function executeSingleProviderSearch(
   baseUrl: string | undefined,
   query: string,
   maxResults: number,
-  tuning: SearchTuningSettings
+  tuning: SearchTuningSettings,
+  authOpts?: { useKeygate?: boolean; authHeader?: string }
 ): Promise<WebSearchResult[]> {
   const limit = Math.max(1, Math.min(20, Math.round(maxResults || tuning.maxResults || 8)));
   const fresh = tuning.freshness;
+  const endpointRaw = (baseUrl?.trim() || PROVIDER_META[provider].defaultBaseUrl).replace(/\/+$/, '');
+  const useKeygate = Boolean(authOpts?.useKeygate);
+  const authHeader = authOpts?.authHeader || '';
 
   if (provider === 'tavily') {
+    const u = new URL(endpointRaw || PROVIDER_META.tavily.defaultBaseUrl);
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const { effectiveKey, allowPrivate } = applyAuthCredentials({
+      headers,
+      url: u,
+      apiKey,
+      authHeader,
+      useKeygate,
+    });
     const body: Record<string, unknown> = {
-      api_key: apiKey,
+      ...(effectiveKey && !useKeygate && !authHeader ? { api_key: effectiveKey } : {}),
       query,
       max_results: limit,
       search_depth: 'basic',
     };
     if (fresh !== 'any') body.time_range = fresh;
-    const res = await fetch('https://api.tavily.com/search', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
-    });
+    const { response: res } = await safeFetch(
+      u.toString(),
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+      },
+      { allowPrivate, timeoutMs: 15000 }
+    );
     if (!res.ok) throw new ProviderHttpError(res.status, `Tavily HTTP ${res.status}`);
     const data = (await res.json()) as {
       results?: Array<{ title?: string; url?: string; content?: string }>;
@@ -502,7 +589,7 @@ async function executeSingleProviderSearch(
   }
 
   if (provider === 'brave') {
-    const u = new URL('https://api.search.brave.com/res/v1/web/search');
+    const u = new URL(endpointRaw || PROVIDER_META.brave.defaultBaseUrl);
     u.searchParams.set('q', query);
     u.searchParams.set('count', String(limit));
     u.searchParams.set('safesearch', tuning.safeSearch ? 'strict' : 'off');
@@ -510,13 +597,20 @@ async function executeSingleProviderSearch(
     else if (fresh === 'week') u.searchParams.set('freshness', 'pw');
     else if (fresh === 'month') u.searchParams.set('freshness', 'pm');
     else if (fresh === 'year') u.searchParams.set('freshness', 'py');
-    const res = await fetch(u.toString(), {
-      headers: {
-        Accept: 'application/json',
-        'X-Subscription-Token': apiKey,
-      },
-      signal: AbortSignal.timeout(15000),
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    const { allowPrivate } = applyAuthCredentials({
+      headers,
+      url: u,
+      apiKey,
+      authHeader,
+      useKeygate,
+      defaultHeaderName: 'X-Subscription-Token',
     });
+    const { response: res } = await safeFetch(
+      u.toString(),
+      { headers },
+      { allowPrivate, timeoutMs: 15000 }
+    );
     if (!res.ok) throw new ProviderHttpError(res.status, `Brave HTTP ${res.status}`);
     const data = (await res.json()) as {
       web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
@@ -530,20 +624,26 @@ async function executeSingleProviderSearch(
   }
 
   if (provider === 'serper') {
+    const u = new URL(endpointRaw || PROVIDER_META.serper.defaultBaseUrl);
     const body: Record<string, unknown> = { q: query, num: limit };
     if (fresh === 'day') body.tbs = 'qdr:d';
     else if (fresh === 'week') body.tbs = 'qdr:w';
     else if (fresh === 'month') body.tbs = 'qdr:m';
     else if (fresh === 'year') body.tbs = 'qdr:y';
-    const res = await fetch('https://google.serper.dev/search', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-KEY': apiKey,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const { allowPrivate } = applyAuthCredentials({
+      headers,
+      url: u,
+      apiKey,
+      authHeader,
+      useKeygate,
+      defaultHeaderName: 'X-API-KEY',
     });
+    const { response: res } = await safeFetch(
+      u.toString(),
+      { method: 'POST', headers, body: JSON.stringify(body) },
+      { allowPrivate, timeoutMs: 15000 }
+    );
     if (!res.ok) throw new ProviderHttpError(res.status, `Serper HTTP ${res.status}`);
     const data = (await res.json()) as {
       organic?: Array<{ title?: string; link?: string; snippet?: string }>;
@@ -557,6 +657,7 @@ async function executeSingleProviderSearch(
   }
 
   if (provider === 'exa') {
+    const u = new URL(endpointRaw || PROVIDER_META.exa.defaultBaseUrl);
     const body: Record<string, unknown> = {
       query,
       numResults: limit,
@@ -566,15 +667,20 @@ async function executeSingleProviderSearch(
       const days = fresh === 'day' ? 1 : fresh === 'week' ? 7 : fresh === 'month' ? 30 : 365;
       body.startPublishedDate = new Date(Date.now() - days * 86_400_000).toISOString();
     }
-    const res = await fetch('https://api.exa.ai/search', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15000),
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const { allowPrivate } = applyAuthCredentials({
+      headers,
+      url: u,
+      apiKey,
+      authHeader,
+      useKeygate,
+      defaultHeaderName: 'x-api-key',
     });
+    const { response: res } = await safeFetch(
+      u.toString(),
+      { method: 'POST', headers, body: JSON.stringify(body) },
+      { allowPrivate, timeoutMs: 15000 }
+    );
     if (!res.ok) throw new ProviderHttpError(res.status, `Exa HTTP ${res.status}`);
     const data = (await res.json()) as {
       results?: Array<{ title?: string; url?: string; text?: string; highlights?: string[] }>;
@@ -588,6 +694,7 @@ async function executeSingleProviderSearch(
   }
 
   if (provider === 'perplexity') {
+    const u = new URL(endpointRaw || PROVIDER_META.perplexity.defaultBaseUrl);
     const body: Record<string, unknown> = {
       model: 'sonar',
       messages: [
@@ -599,15 +706,21 @@ async function executeSingleProviderSearch(
       ],
     };
     if (fresh !== 'any') body.search_recency_filter = fresh;
-    const res = await fetch('https://api.perplexity.ai/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(25000),
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const { allowPrivate } = applyAuthCredentials({
+      headers,
+      url: u,
+      apiKey,
+      authHeader,
+      useKeygate,
+      defaultHeaderName: 'Authorization',
+      defaultHeaderPrefix: 'Bearer ',
     });
+    const { response: res } = await safeFetch(
+      u.toString(),
+      { method: 'POST', headers, body: JSON.stringify(body) },
+      { allowPrivate, timeoutMs: 25000 }
+    );
     if (!res.ok) throw new ProviderHttpError(res.status, `Perplexity HTTP ${res.status}`);
     const data = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
@@ -655,7 +768,7 @@ async function executeSingleProviderSearch(
   const root = (baseUrl || process.env.SEARXNG_BASE_URL || '').trim().replace(/\/+$/, '');
   if (!root) throw new ProviderHttpError(400, 'SearXNG base URL is not configured.');
   const safeBase = await assertSafeUrl(root, { allowPrivate: true });
-  const searchUrl = new URL('/search', safeBase);
+  const searchUrl = safeBase.pathname.endsWith('/search') ? new URL(safeBase.toString()) : new URL('/search', safeBase);
   searchUrl.searchParams.set('q', query);
   searchUrl.searchParams.set('format', 'json');
   searchUrl.searchParams.set('safesearch', tuning.safeSearch ? '2' : '0');
@@ -664,7 +777,15 @@ async function executeSingleProviderSearch(
   }
 
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  applyAuthCredentials({
+    headers,
+    url: searchUrl,
+    apiKey,
+    authHeader,
+    useKeygate,
+    defaultHeaderName: 'Authorization',
+    defaultHeaderPrefix: 'Bearer ',
+  });
 
   const { response: res } = await safeFetch(
     searchUrl.toString(),
@@ -709,10 +830,18 @@ export async function runMultiSearch(options: {
     const now = Date.now();
     const candidates: Array<{ id: string | null; label: string; apiKey: string; rec?: StoredKeyRecord }> = [];
 
+    const gw = loadGatewayConfig();
+    const gwKey = getEffectiveGatewayKey(gw);
     const enabledKeys = provCfg.keys
       .slice()
       .sort((a, b) => a.priority - b.priority)
-      .filter((k) => k.enabled && (PROVIDER_META[provId].keyOptional || k.apiKey.trim()));
+      .filter(
+        (k) =>
+          k.enabled &&
+          (PROVIDER_META[provId].keyOptional ||
+            k.apiKey.trim() ||
+            ((k.useKeygate || provCfg.useKeygate || gw.enabled) && gwKey))
+      );
 
     const nonCooling = enabledKeys.filter((k) => !k.cooldownUntil || k.cooldownUntil <= now);
     const orderedKeys = nonCooling.length > 0 ? nonCooling : enabledKeys;
@@ -723,6 +852,10 @@ export async function runMultiSearch(options: {
     const envKey = getEnvFallbackKey(provId);
     if (envKey && !candidates.some((c) => c.apiKey === envKey)) {
       candidates.push({ id: null, label: `${PROVIDER_META[provId].envVar} (env)`, apiKey: envKey });
+    }
+
+    if (candidates.length === 0 && (provCfg.useKeygate || gw.enabled) && gwKey) {
+      candidates.push({ id: null, label: 'Keygate Master Key', apiKey: '' });
     }
 
     if (
@@ -744,10 +877,14 @@ export async function runMultiSearch(options: {
         const results = await executeSingleProviderSearch(
           provId,
           cand.apiKey,
-          provCfg.baseUrl,
+          cand.rec?.baseUrl?.trim() || provCfg.baseUrl,
           query,
           maxResults,
-          cfg.tuning
+          cfg.tuning,
+          {
+            useKeygate: Boolean(cand.rec?.useKeygate || provCfg.useKeygate),
+            authHeader: cand.rec?.authHeader?.trim() || provCfg.authHeader || '',
+          }
         );
         const latencyMs = Date.now() - start;
         if (cand.rec) {
@@ -827,10 +964,14 @@ export async function testSavedSearchKey(
     const results = await executeSingleProviderSearch(
       providerId,
       rec.apiKey,
-      provCfg.baseUrl,
+      rec.baseUrl?.trim() || provCfg.baseUrl,
       'Walla Walla Washington',
       3,
-      cfg.tuning
+      cfg.tuning,
+      {
+        useKeygate: Boolean(rec.useKeygate || provCfg.useKeygate),
+        authHeader: rec.authHeader?.trim() || provCfg.authHeader || '',
+      }
     );
     const latencyMs = Date.now() - start;
     rec.usageDate = today;

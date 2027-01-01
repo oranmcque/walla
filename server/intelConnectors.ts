@@ -10,8 +10,11 @@ import type {
 } from '../src/types';
 import { getAppSettings } from './db';
 import { FOLLOW_THE_MONEY_SYSTEM_PROMPT } from './intelPresets';
+import { applyAuthCredentials } from './gatewayConfig';
 import {
+  type IntelConnectorId,
   getCachedValue,
+  getConnectorRuntimeConfig,
   getEffectiveLittleSisKey,
   getEffectiveOpenFecKey,
   loadIntelConfig,
@@ -53,12 +56,49 @@ async function fetchJsonWithTimeout<T>(
   url: string,
   init: RequestInit = {},
   timeoutMs = 11_000,
-  retries = 1
+  retries = 1,
+  connectorId?: IntelConnectorId
 ): Promise<T> {
+  const conn = connectorId ? getConnectorRuntimeConfig(connectorId) : undefined;
+  if (conn && !conn.enabled) {
+    throw new Error(`Connector "${connectorId}" is disabled in Settings → Intel / Money APIs.`);
+  }
+
+  const parsedUrl = new URL(url);
+  const headers: Record<string, string> = {};
+  if (init.headers) {
+    if (init.headers instanceof Headers) {
+      init.headers.forEach((v, k) => {
+        headers[k] = v;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (const [k, v] of init.headers) headers[k] = v;
+    } else {
+      Object.assign(headers, init.headers);
+    }
+  }
+
+  let allowPrivate = false;
+  if (conn) {
+    const authRes = applyAuthCredentials({
+      headers,
+      url: parsedUrl,
+      apiKey: conn.apiKey || '',
+      authHeader: conn.authHeader || '',
+      useKeygate: conn.useKeygate,
+      defaultHeaderName: connectorId === 'littlesis' ? 'Authorization' : undefined,
+      defaultHeaderPrefix: connectorId === 'littlesis' ? 'Bearer ' : undefined,
+    });
+    allowPrivate = authRes.allowPrivate || Boolean(conn.useKeygate);
+  }
+
+  const finalUrl = parsedUrl.toString();
+  const finalInit: RequestInit = { ...init, headers };
+
   let lastErr: unknown = null;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const { response } = await safeFetch(url, init, { timeoutMs, maxRedirects: 3 });
+      const { response } = await safeFetch(finalUrl, finalInit, { timeoutMs, maxRedirects: 3, allowPrivate });
       if (response.status === 429 && attempt < retries) {
         await new Promise((r) => setTimeout(r, 900));
         continue;
@@ -121,11 +161,14 @@ export async function searchSecEntities(query: string, force = false): Promise<{
   let cached = Boolean(allTickers);
 
   if (!allTickers) {
+    const secConn = getConnectorRuntimeConfig('sec_edgar');
+    const tickersUrl = (secConn.secondaryUrl || 'https://www.sec.gov/files/company_tickers.json').trim();
     const raw = await fetchJsonWithTimeout<Record<string, { cik_str: number; ticker: string; title: string }>>(
-      'https://www.sec.gov/files/company_tickers.json',
+      tickersUrl,
       { headers: secHeaders() },
       12_000,
-      1
+      1,
+      'sec_edgar'
     );
     allTickers = Object.values(raw || {});
     setCachedValue(tickerCacheKey, allTickers, 1440); // 24h cache
@@ -204,7 +247,7 @@ export async function getSecFilings(cikRaw: string, force = false): Promise<{
         primaryDocDescription?: string[];
       };
     };
-  }>(`https://data.sec.gov/submissions/CIK${cik}.json`, { headers: secHeaders() }, 12_000, 1);
+  }>(`${getConnectorRuntimeConfig('sec_edgar').endpointUrl.replace(/\/+$/, '')}/CIK${cik}.json`, { headers: secHeaders() }, 12_000, 1, 'sec_edgar');
 
   const recent = data.filings?.recent;
   const targetForms = new Set(['10-K', '10-K/A', 'DEF 14A', 'DEFA14A', '13F-HR', '13F-HR/A', 'SC 13G', 'SC 13D']);
@@ -299,14 +342,15 @@ export async function searchFederalContracts(recipientName: string, force = fals
     const res = await fetchJsonWithTimeout<{
       results?: Array<Record<string, unknown>>;
     }>(
-      'https://api.usaspending.gov/api/v2/search/spending_by_award/',
+      getConnectorRuntimeConfig('usaspending').endpointUrl,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
         body: JSON.stringify(payload),
       },
       12_000,
-      1
+      1,
+      'usaspending'
     );
     return res.results || [];
   };
@@ -378,14 +422,16 @@ export async function searchNonprofits(query: string, einHint?: string, force = 
   let targetEin = cleanEin;
   const searchOrgs: Array<{ ein: number | string; name: string; city?: string; state?: string; ntee_code?: string }> = [];
 
+  const ppBase = getConnectorRuntimeConfig('propublica_990').endpointUrl.replace(/\/+$/, '');
   if (!targetEin && q) {
     const res = await fetchJsonWithTimeout<{
       organizations?: Array<{ ein: number | string; name: string; city?: string; state?: string; ntee_code?: string }>;
     }>(
-      `https://projects.propublica.org/nonprofits/api/v2/search.json?q=${encodeURIComponent(q)}`,
+      `${ppBase}/search.json?q=${encodeURIComponent(q)}`,
       { headers: { Accept: 'application/json' } },
       10_000,
-      1
+      1,
+      'propublica_990'
     );
     const list = res.organizations || [];
     searchOrgs.push(...list.slice(0, 6));
@@ -407,10 +453,11 @@ export async function searchNonprofits(query: string, einHint?: string, force = 
         formtype?: number;
       }>;
     }>(
-      `https://projects.propublica.org/nonprofits/api/v2/organizations/${encodeURIComponent(targetEin)}.json`,
+      `${ppBase}/organizations/${encodeURIComponent(targetEin)}.json`,
       { headers: { Accept: 'application/json' } },
       10_000,
-      1
+      1,
+      'propublica_990'
     ).catch(() => null);
 
     if (detail?.organization) {
@@ -500,6 +547,7 @@ export async function searchLittleSis(query: string, force = false): Promise<{
   };
   if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
 
+  const lsBase = getConnectorRuntimeConfig('littlesis').endpointUrl.replace(/\/+$/, '');
   const data = await fetchJsonWithTimeout<{
     data?: Array<{
       id: number | string;
@@ -512,10 +560,11 @@ export async function searchLittleSis(query: string, force = false): Promise<{
       links?: { self?: string };
     }>;
   }>(
-    `https://littlesis.org/api/entities/search?q=${encodeURIComponent(q)}&num=5`,
+    `${lsBase}/entities/search?q=${encodeURIComponent(q)}&num=5`,
     { headers },
     10_000,
-    0
+    0,
+    'littlesis'
   );
 
   const receipts: IntelReceipt[] = [];
@@ -561,10 +610,11 @@ export async function searchLittleSis(query: string, force = false): Promise<{
         attributes?: { name?: string; primary_ext?: string };
       }>;
     }>(
-      `https://littlesis.org/api/entities/${encodeURIComponent(primaryId)}/relationships?num=10`,
+      `${lsBase}/entities/${encodeURIComponent(primaryId)}/relationships?num=10`,
       { headers },
       9_000,
-      0
+      0,
+      'littlesis'
     ).catch(() => null);
 
     const incMap = new Map<string, string>();
@@ -678,10 +728,11 @@ export async function searchGleif(query: string, force = false): Promise<{
       };
     }>;
   }>(
-    `https://api.gleif.org/api/v1/lei-records?filter[entity.legalName]=${encodeURIComponent(q)}&page[size]=5`,
+    `${getConnectorRuntimeConfig('gleif').endpointUrl.replace(/\/+$/, '')}?filter[entity.legalName]=${encodeURIComponent(q)}&page[size]=5`,
     { headers: { Accept: 'application/vnd.api+json' } },
     11_000,
-    1
+    1,
+    'gleif'
   );
 
   const receipts: IntelReceipt[] = [];
@@ -827,10 +878,11 @@ export async function searchSenateLobbying(query: string, force = false): Promis
       }>;
     }>;
   }>(
-    `https://lda.senate.gov/api/v1/filings/?${params.toString()}`,
+    `${getConnectorRuntimeConfig('senate_lda').endpointUrl.replace(/\/+$/, '')}/?${params.toString()}`,
     { headers: { Accept: 'application/json' } },
     12_000,
-    1
+    1,
+    'senate_lda'
   );
 
   const receipts: IntelReceipt[] = [];
@@ -984,12 +1036,19 @@ export async function searchOpenFec(query: string, force = false): Promise<{
     if (hit) return { ...hit, usingDemoKey: isDemo, cached: true };
   }
 
+  const fecCfg = getConnectorRuntimeConfig('openfec');
+  const fecBase = fecCfg.endpointUrl.replace(/\/+$/, '');
+  const skipQueryApiKey = Boolean(fecCfg.useKeygate || fecCfg.authHeader);
+  const effectiveIsDemo = skipQueryApiKey ? false : isDemo;
+
   const commParams = new URLSearchParams({
     q,
-    api_key: apiKey,
     per_page: '5',
     sort: '-receipts',
   });
+  if (!skipQueryApiKey) {
+    commParams.set('api_key', apiKey);
+  }
 
   const data = await fetchJsonWithTimeout<{
     results?: Array<{
@@ -1000,7 +1059,7 @@ export async function searchOpenFec(query: string, force = false): Promise<{
       cycles?: number[];
       party_full?: string;
     }>;
-  }>(`https://api.open.fec.gov/v1/committees/?${commParams.toString()}`, {}, 11_000, 1);
+  }>(`${fecBase}/committees/?${commParams.toString()}`, {}, 11_000, 1, 'openfec');
 
   const receipts: IntelReceipt[] = [];
   const discoveredNodes: MoneyMapNode[] = [];
@@ -1032,10 +1091,12 @@ export async function searchOpenFec(query: string, force = false): Promise<{
     const topName = String(comms[0].name || q);
     const disbParams = new URLSearchParams({
       committee_id: topCid,
-      api_key: apiKey,
       per_page: '8',
       sort: '-disbursement_amount',
     });
+    if (!skipQueryApiKey) {
+      disbParams.set('api_key', apiKey);
+    }
     const disb = await fetchJsonWithTimeout<{
       results?: Array<{
         recipient_name?: string;
@@ -1046,7 +1107,7 @@ export async function searchOpenFec(query: string, force = false): Promise<{
         disbursement_description?: string;
         pdf_url?: string;
       }>;
-    }>(`https://api.open.fec.gov/v1/schedules/schedule_b/?${disbParams.toString()}`, {}, 10_000, 0).catch(() => null);
+    }>(`${fecBase}/schedules/schedule_b/?${disbParams.toString()}`, {}, 10_000, 0, 'openfec').catch(() => null);
 
     for (const row of disb?.results || []) {
       const recip = String(row.recipient_name || 'Recipient Committee').trim();
@@ -1102,7 +1163,7 @@ export async function searchOpenFec(query: string, force = false): Promise<{
 
   const out = { receipts, discoveredNodes, discoveredEdges };
   setCachedValue(cacheKey, out);
-  return { ...out, usingDemoKey: isDemo, cached: false };
+  return { ...out, usingDemoKey: effectiveIsDemo, cached: false };
 }
 
 // ============================================================

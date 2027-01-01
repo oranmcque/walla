@@ -18,6 +18,7 @@ import type {
   StorageMode,
   StorageStatus,
 } from '../types';
+import { GatewaySettings } from './GatewaySettings';
 import { IntelApiSettings } from './IntelApiSettings';
 import { LlmFailoverSettings } from './LlmFailoverSettings';
 import { LlmStatusPill } from './LlmStatusPill';
@@ -31,7 +32,7 @@ interface SettingsViewProps {
   onLlmConfigChanged?: (cfg: LlmConfigPublic) => void;
 }
 
-type SettingsTab = 'news' | 'intel' | 'providers' | 'tuning' | 'search' | 'browser' | 'agents' | 'storage';
+type SettingsTab = 'gateway' | 'news' | 'intel' | 'providers' | 'tuning' | 'search' | 'browser' | 'agents' | 'storage';
 
 const ENV_TEMPLATE = `# AI Providers (set in .env or Secrets — or use the multi-key JSON manager)
 GEMINI_API_KEY=""
@@ -78,6 +79,7 @@ const FALLBACK_MODELS: Record<AiProviderId, string> = {
 };
 
 const TABS: Array<{ id: SettingsTab; label: string }> = [
+  { id: 'gateway', label: 'Keygate / Gateway' },
   { id: 'news', label: 'News Feeds' },
   { id: 'intel', label: 'Intel / Money APIs' },
   { id: 'providers', label: 'LLM Providers' },
@@ -337,6 +339,10 @@ export function SettingsView({
         </div>
 
         {/* Active Sub-Tab */}
+        {subTab === 'gateway' && (
+          <GatewaySettings onNotice={onSettingsSaved} onError={onError} />
+        )}
+
         {subTab === 'news' && (
           <NewsFeedsSettings onNotice={onSettingsSaved} onError={onError} />
         )}

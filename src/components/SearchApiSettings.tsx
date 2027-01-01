@@ -29,13 +29,42 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
   const [addingFor, setAddingFor] = useState<SearchProviderId | null>(null);
   const [newLabel, setNewLabel] = useState('');
   const [newKey, setNewKey] = useState('');
+  const [newBaseUrl, setNewBaseUrl] = useState('');
+  const [newUseKeygate, setNewUseKeygate] = useState(false);
+  const [newAuthHeader, setNewAuthHeader] = useState('');
   const [testingKeyId, setTestingKeyId] = useState<string | null>(null);
-  const [searxUrlDraft, setSearxUrlDraft] = useState('');
+  const [providerDrafts, setProviderDrafts] = useState<
+    Record<string, { baseUrl: string; authHeader: string; useKeygate: boolean }>
+  >({});
   const [busyProvider, setBusyProvider] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [expandedKeyIds, setExpandedKeyIds] = useState<Record<string, boolean>>({});
-  const [cooldownDrafts, setCooldownDrafts] = useState<Record<string, string>>({});
+  const [keyDrafts, setKeyDrafts] = useState<
+    Record<
+      string,
+      {
+        cooldownOverrideSec: string;
+        baseUrl: string;
+        authHeader: string;
+        useKeygate: boolean;
+        newApiKey: string;
+      }
+    >
+  >({});
   const [resettingCooldowns, setResettingCooldowns] = useState(false);
+
+  const syncProviderDrafts = (cfg: SearchConfigPublic) => {
+    const next: Record<string, { baseUrl: string; authHeader: string; useKeygate: boolean }> = {};
+    for (const id of cfg.providerOrder) {
+      const p = cfg.providers[id];
+      next[id] = {
+        baseUrl: p.baseUrl || '',
+        authHeader: p.authHeader || '',
+        useKeygate: Boolean(p.useKeygate),
+      };
+    }
+    setProviderDrafts(next);
+  };
 
   useEffect(() => {
     const t = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -54,8 +83,9 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
       const res = await fetch('/api/search/config');
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not load search API settings.');
-      setConfig(data as SearchConfigPublic);
-      setSearxUrlDraft((data as SearchConfigPublic).providers.searxng.baseUrl || '');
+      const loaded = data as SearchConfigPublic;
+      setConfig(loaded);
+      syncProviderDrafts(loaded);
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Failed to load Search API settings.');
     } finally {
@@ -102,19 +132,32 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
     }
   };
 
-  const saveSearxUrl = async () => {
-    setBusyProvider('searxng');
+  const saveProviderEndpoint = async (providerId: SearchProviderId, overrideBaseUrl?: string) => {
+    const draft = providerDrafts[providerId] ?? {
+      baseUrl: config.providers[providerId].baseUrl || '',
+      authHeader: config.providers[providerId].authHeader || '',
+      useKeygate: Boolean(config.providers[providerId].useKeygate),
+    };
+    setBusyProvider(providerId);
     try {
-      const res = await fetch('/api/search/config/searxng', {
+      const nextUrl = overrideBaseUrl !== undefined ? overrideBaseUrl : draft.baseUrl.trim();
+      const res = await fetch(`/api/search/config/${providerId}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ baseUrl: searxUrlDraft }),
+        body: JSON.stringify({
+          baseUrl: nextUrl,
+          useKeygate: draft.useKeygate,
+          authHeader: draft.authHeader.trim(),
+        }),
       });
-      if (!res.ok) throw new Error('Could not save SearXNG URL.');
-      setConfig((await res.json()) as SearchConfigPublic);
-      onNotice('Saved SearXNG base URL.');
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Could not save ${config.providers[providerId].label} endpoint.`);
+      const updated = data as SearchConfigPublic;
+      setConfig(updated);
+      syncProviderDrafts(updated);
+      onNotice(`Saved ${config.providers[providerId].label} endpoint & auth settings.`);
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Failed to save URL.');
+      onError(err instanceof Error ? err.message : 'Failed to save provider settings.');
     } finally {
       setBusyProvider(null);
     }
@@ -122,15 +165,22 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
 
   const handleAddKey = async (providerId: SearchProviderId) => {
     const trimmed = newKey.trim();
-    const optional = config.providers[providerId].keyOptional;
+    const prov = config.providers[providerId];
+    const optional = prov.keyOptional || newUseKeygate || Boolean(prov.useKeygate);
     if (!optional && !trimmed) {
-      onError('Enter an API key before saving.');
+      onError('Enter an API key or enable Use Keygate before saving.');
       return;
     }
     const res = await fetch(`/api/search/config/${providerId}/keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ label: newLabel.trim(), apiKey: trimmed }),
+      body: JSON.stringify({
+        label: newLabel.trim(),
+        apiKey: trimmed,
+        baseUrl: newBaseUrl.trim() || undefined,
+        useKeygate: newUseKeygate,
+        authHeader: newAuthHeader.trim() || undefined,
+      }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -140,6 +190,9 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
     setConfig(data as SearchConfigPublic);
     setNewLabel('');
     setNewKey('');
+    setNewBaseUrl('');
+    setNewUseKeygate(false);
+    setNewAuthHeader('');
     setAddingFor(null);
     onNotice(`Added key to ${config.providers[providerId].label}.`);
   };
@@ -231,20 +284,30 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
     }
   };
 
-  const saveKeyCooldownOverride = async (providerId: SearchProviderId, keyId: string) => {
-    const raw = (cooldownDrafts[keyId] ?? '').trim();
+  const saveKeyOverrides = async (providerId: SearchProviderId, keyId: string) => {
+    const draft = keyDrafts[keyId];
+    if (!draft) return;
+    const rawCd = draft.cooldownOverrideSec.trim();
+    const payload: Record<string, unknown> = {
+      cooldownOverrideSec: rawCd === '' ? null : Number(rawCd),
+      baseUrl: draft.baseUrl.trim(),
+      useKeygate: draft.useKeygate,
+      authHeader: draft.authHeader.trim(),
+    };
+    if (draft.newApiKey.trim()) {
+      payload.apiKey = draft.newApiKey.trim();
+    }
     const res = await fetch(`/api/search/config/${providerId}/keys/${keyId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        cooldownOverrideSec: raw === '' ? null : Number(raw),
-      }),
+      body: JSON.stringify(payload),
     });
     if (res.ok) {
       setConfig((await res.json()) as SearchConfigPublic);
-      onNotice('Updated key cooldown override.');
+      setKeyDrafts((prev) => ({ ...prev, [keyId]: { ...draft, newApiKey: '' } }));
+      onNotice('Updated key endpoint & auth overrides.');
     } else {
-      onError('Could not save cooldown override.');
+      onError('Could not save key overrides.');
     }
   };
 
@@ -409,91 +472,190 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
                     />
                     Enabled
                   </label>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAddingFor(isAdding ? null : provId);
-                      setNewLabel('');
-                      setNewKey('');
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-700 hover:border-cyan-400 text-xs text-cyan-200 whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Add Key
-                  </button>
-                </div>
-              </div>
-
-              {/* SearXNG Custom Base URL */}
-              {p.requiresBaseUrl && (
-                <div className="flex flex-wrap items-end gap-2 pt-2 border-t border-slate-800/70">
-                  <div className="flex-1 min-w-[220px]">
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      SearXNG Instance Base URL (supports LAN / localhost / HTTPS)
-                    </label>
-                    <input
-                      type="url"
-                      value={searxUrlDraft}
-                      onChange={(e) => setSearxUrlDraft(e.target.value)}
-                      placeholder="https://searx.yourdomain.com or http://127.0.0.1:8888"
-                      className="w-full rounded border border-slate-700 bg-[#080A0D] px-3 py-1.5 text-xs font-mono-tabular text-slate-100 focus:outline-none focus:border-cyan-400"
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    disabled={busyProvider === 'searxng'}
-                    onClick={() => void saveSearxUrl()}
-                    className="px-3 py-1.5 rounded border border-slate-700 hover:border-emerald-400 text-xs text-emerald-200 disabled:opacity-50"
-                  >
-                    Save URL
-                  </button>
-                </div>
-              )}
-
-              {/* Dynamic + Add Key Form */}
-              {isAdding && (
-                <div className="rounded border border-cyan-500/30 bg-[#080A0D] p-3 grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
-                  <div className="md:col-span-3">
-                    <label className="block text-[11px] text-slate-400 mb-1">Label</label>
-                    <input
-                      type="text"
-                      value={newLabel}
-                      onChange={(e) => setNewLabel(e.target.value)}
-                      placeholder="Primary / Backup #2"
-                      className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
-                    />
-                  </div>
-                  <div className="md:col-span-6">
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      API Key {p.keyOptional ? '(optional)' : ''}
-                    </label>
-                    <input
-                      type="password"
-                      autoComplete="off"
-                      value={newKey}
-                      onChange={(e) => setNewKey(e.target.value)}
-                      placeholder={`Paste ${p.label} API key...`}
-                      className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100 focus:outline-none focus:border-cyan-400"
-                    />
-                  </div>
-                  <div className="md:col-span-3 flex items-center justify-end gap-2">
                     <button
                       type="button"
-                      onClick={() => setAddingFor(null)}
-                      className="px-2.5 py-1.5 rounded text-xs text-slate-400 hover:text-slate-200"
+                      onClick={() => {
+                        setAddingFor(isAdding ? null : provId);
+                        setNewLabel('');
+                        setNewKey('');
+                        setNewBaseUrl('');
+                        setNewUseKeygate(Boolean(p.useKeygate));
+                        setNewAuthHeader(p.authHeader || '');
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-700 hover:border-cyan-400 text-xs text-cyan-200 whitespace-nowrap"
                     >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleAddKey(provId)}
-                      className="px-3 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-slate-950"
-                    >
-                      Save Key
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Key
                     </button>
                   </div>
                 </div>
-              )}
+
+                {/* Custom Endpoint URL & Auth (ALL 6 providers) */}
+                {(() => {
+                  const pDraft = providerDrafts[provId] ?? {
+                    baseUrl: p.baseUrl || '',
+                    authHeader: p.authHeader || '',
+                    useKeygate: Boolean(p.useKeygate),
+                  };
+                  return (
+                    <div className="pt-2.5 border-t border-slate-800/70 grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end text-xs">
+                      <div className="md:col-span-5">
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="text-[11px] text-slate-400">
+                            Endpoint URL {p.requiresBaseUrl ? '(supports LAN / localhost)' : '(custom / Keygate override)'}
+                          </label>
+                          {p.defaultBaseUrl && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setProviderDrafts((prev) => ({
+                                  ...prev,
+                                  [provId]: { ...pDraft, baseUrl: p.defaultBaseUrl || '' },
+                                }))
+                              }
+                              className="text-[10px] text-cyan-400/80 hover:text-cyan-300"
+                            >
+                              Default URL
+                            </button>
+                          )}
+                        </div>
+                        <input
+                          type="url"
+                          value={pDraft.baseUrl}
+                          onChange={(e) =>
+                            setProviderDrafts((prev) => ({
+                              ...prev,
+                              [provId]: { ...pDraft, baseUrl: e.target.value },
+                            }))
+                          }
+                          placeholder={p.defaultBaseUrl || 'https://searx.yourdomain.com or http://62.171.135.244:7000/...'}
+                          className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100 focus:outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div className="md:col-span-3">
+                        <label className="block text-[11px] text-slate-400 mb-1">Auth Header (optional)</label>
+                        <input
+                          type="text"
+                          value={pDraft.authHeader}
+                          onChange={(e) =>
+                            setProviderDrafts((prev) => ({
+                              ...prev,
+                              [provId]: { ...pDraft, authHeader: e.target.value },
+                            }))
+                          }
+                          placeholder="Authorization / x-api-key"
+                          className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100 focus:outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div className="md:col-span-2 pb-1.5">
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-200 cursor-pointer whitespace-nowrap">
+                          <input
+                            type="checkbox"
+                            checked={pDraft.useKeygate}
+                            onChange={(e) =>
+                              setProviderDrafts((prev) => ({
+                                ...prev,
+                                [provId]: { ...pDraft, useKeygate: e.target.checked },
+                              }))
+                            }
+                            className="accent-amber-400"
+                          />
+                          Use Keygate
+                        </label>
+                      </div>
+                      <div className="md:col-span-2 flex justify-end">
+                        <button
+                          type="button"
+                          disabled={busyProvider === provId}
+                          onClick={() => void saveProviderEndpoint(provId)}
+                          className="w-full md:w-auto px-3 py-1.5 rounded border border-slate-700 hover:border-emerald-400 text-xs text-emerald-200 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {busyProvider === provId ? 'Saving...' : 'Save Endpoint'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Dynamic + Add Key Form */}
+                {isAdding && (
+                  <div className="rounded border border-cyan-500/30 bg-[#080A0D] p-3 space-y-2.5">
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
+                      <div className="md:col-span-3">
+                        <label className="block text-[11px] text-slate-400 mb-1">Label</label>
+                        <input
+                          type="text"
+                          value={newLabel}
+                          onChange={(e) => setNewLabel(e.target.value)}
+                          placeholder="Primary / Backup #2"
+                          className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs text-slate-100 focus:outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div className="md:col-span-6">
+                        <label className="block text-[11px] text-slate-400 mb-1">
+                          API Key {p.keyOptional || newUseKeygate ? '(optional — blank uses Keygate)' : ''}
+                        </label>
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          value={newKey}
+                          onChange={(e) => setNewKey(e.target.value)}
+                          placeholder={newUseKeygate ? 'Blank to use Keygate master key' : `Paste ${p.label} API key...`}
+                          className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100 focus:outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div className="md:col-span-3 pb-1.5">
+                        <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-200 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={newUseKeygate}
+                            onChange={(e) => setNewUseKeygate(e.target.checked)}
+                            className="accent-amber-400"
+                          />
+                          Use Keygate key
+                        </label>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2 items-end">
+                      <div className="md:col-span-6">
+                        <label className="block text-[11px] text-slate-400 mb-1">Per-Key Base URL Override (optional)</label>
+                        <input
+                          type="url"
+                          value={newBaseUrl}
+                          onChange={(e) => setNewBaseUrl(e.target.value)}
+                          placeholder="Leave blank to use provider endpoint"
+                          className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100 focus:outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div className="md:col-span-3">
+                        <label className="block text-[11px] text-slate-400 mb-1">Auth Header Override</label>
+                        <input
+                          type="text"
+                          value={newAuthHeader}
+                          onChange={(e) => setNewAuthHeader(e.target.value)}
+                          placeholder="Optional header name"
+                          className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100 focus:outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                      <div className="md:col-span-3 flex items-center justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setAddingFor(null)}
+                          className="px-2.5 py-1.5 rounded text-xs text-slate-400 hover:text-slate-200"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleAddKey(provId)}
+                          className="px-3 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-xs font-semibold text-slate-950"
+                        >
+                          Save Key
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
               {/* Dynamic Keys List */}
               {p.keys.length > 0 ? (
@@ -502,12 +664,13 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
                     const st = statusText(k);
                     const isExpanded = Boolean(expandedKeyIds[k.id]);
                     const liveCd = fmtCd(k.cooldownUntil);
-                    const cdVal =
-                      cooldownDrafts[k.id] !== undefined
-                        ? cooldownDrafts[k.id]
-                        : k.cooldownOverrideSec === null
-                        ? ''
-                        : String(k.cooldownOverrideSec);
+                    const kDraft = keyDrafts[k.id] ?? {
+                      cooldownOverrideSec: k.cooldownOverrideSec === null ? '' : String(k.cooldownOverrideSec),
+                      baseUrl: k.baseUrl || '',
+                      authHeader: k.authHeader || '',
+                      useKeygate: Boolean(k.useKeygate),
+                      newApiKey: '',
+                    };
                     return (
                       <div key={k.id} className="text-xs">
                         <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2">
@@ -534,9 +697,21 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
                             </div>
                             <button
                               type="button"
-                              onClick={() =>
-                                setExpandedKeyIds((prev) => ({ ...prev, [k.id]: !prev[k.id] }))
-                              }
+                              onClick={() => {
+                                setExpandedKeyIds((prev) => ({ ...prev, [k.id]: !prev[k.id] }));
+                                if (!keyDrafts[k.id]) {
+                                  setKeyDrafts((prev) => ({
+                                    ...prev,
+                                    [k.id]: {
+                                      cooldownOverrideSec: k.cooldownOverrideSec === null ? '' : String(k.cooldownOverrideSec),
+                                      baseUrl: k.baseUrl || '',
+                                      authHeader: k.authHeader || '',
+                                      useKeygate: Boolean(k.useKeygate),
+                                      newApiKey: '',
+                                    },
+                                  }));
+                                }
+                              }}
                               className="p-0.5 text-slate-500 hover:text-slate-200 shrink-0"
                               aria-label="Toggle key details"
                             >
@@ -555,6 +730,11 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
                                 <span className="font-mono-tabular text-[11px] text-slate-500">
                                   {k.maskedKey}
                                 </span>
+                                {(k.useKeygate || p.useKeygate) && (
+                                  <span className="font-mono-tabular text-[10px] text-amber-300">
+                                    · Keygate
+                                  </span>
+                                )}
                                 <span className={`font-mono-tabular text-[10px] ${st.cls}`}>
                                   · {st.text}
                                 </span>
@@ -602,29 +782,100 @@ export function SearchApiSettings({ onNotice, onError }: SearchApiSettingsProps)
                         </div>
 
                         {isExpanded && (
-                          <div className="px-4 py-2.5 border-t border-slate-800/70 bg-[#0D1117]/60 flex flex-wrap items-end gap-3 text-[11px]">
-                            <div>
-                              <label className="block text-[10px] text-slate-500 mb-1">
-                                Cooldown Override (sec, blank = default)
-                              </label>
-                              <input
-                                type="number"
-                                min={0}
-                                value={cdVal}
-                                onChange={(e) =>
-                                  setCooldownDrafts((prev) => ({ ...prev, [k.id]: e.target.value }))
-                                }
-                                placeholder="60"
-                                className="w-36 rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1 text-xs font-mono-tabular text-slate-100"
-                              />
+                          <div className="px-4 py-3 border-t border-slate-800/70 bg-[#0D1117]/60 space-y-2.5 text-[11px]">
+                            <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                              <div className="md:col-span-5">
+                                <label className="block text-[10px] text-slate-500 mb-1">
+                                  Base URL Override (blank = provider URL)
+                                </label>
+                                <input
+                                  type="url"
+                                  value={kDraft.baseUrl}
+                                  onChange={(e) =>
+                                    setKeyDrafts((prev) => ({
+                                      ...prev,
+                                      [k.id]: { ...kDraft, baseUrl: e.target.value },
+                                    }))
+                                  }
+                                  placeholder={p.baseUrl || p.defaultBaseUrl || 'https://...'}
+                                  className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1 text-xs font-mono-tabular text-slate-100"
+                                />
+                              </div>
+                              <div className="md:col-span-3">
+                                <label className="block text-[10px] text-slate-500 mb-1">Auth Header Override</label>
+                                <input
+                                  type="text"
+                                  value={kDraft.authHeader}
+                                  onChange={(e) =>
+                                    setKeyDrafts((prev) => ({
+                                      ...prev,
+                                      [k.id]: { ...kDraft, authHeader: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="Optional header name"
+                                  className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1 text-xs font-mono-tabular text-slate-100"
+                                />
+                              </div>
+                              <div className="md:col-span-4">
+                                <label className="block text-[10px] text-slate-500 mb-1">Replace API Key</label>
+                                <input
+                                  type="password"
+                                  autoComplete="off"
+                                  value={kDraft.newApiKey}
+                                  onChange={(e) =>
+                                    setKeyDrafts((prev) => ({
+                                      ...prev,
+                                      [k.id]: { ...kDraft, newApiKey: e.target.value },
+                                    }))
+                                  }
+                                  placeholder="Leave blank to keep"
+                                  className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1 text-xs font-mono-tabular text-slate-100"
+                                />
+                              </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => void saveKeyCooldownOverride(provId, k.id)}
-                              className="px-2.5 py-1 rounded border border-cyan-500/50 text-cyan-200 hover:bg-cyan-500/15"
-                            >
-                              Save Override
-                            </button>
+                            <div className="flex flex-wrap items-end justify-between gap-3">
+                              <div className="flex flex-wrap items-end gap-4">
+                                <div>
+                                  <label className="block text-[10px] text-slate-500 mb-1">
+                                    Cooldown Override (sec, blank = default)
+                                  </label>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    value={kDraft.cooldownOverrideSec}
+                                    onChange={(e) =>
+                                      setKeyDrafts((prev) => ({
+                                        ...prev,
+                                        [k.id]: { ...kDraft, cooldownOverrideSec: e.target.value },
+                                      }))
+                                    }
+                                    placeholder="60"
+                                    className="w-36 rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1 text-xs font-mono-tabular text-slate-100"
+                                  />
+                                </div>
+                                <label className="inline-flex items-center gap-1.5 text-[11px] text-amber-200 cursor-pointer pb-1">
+                                  <input
+                                    type="checkbox"
+                                    checked={kDraft.useKeygate}
+                                    onChange={(e) =>
+                                      setKeyDrafts((prev) => ({
+                                        ...prev,
+                                        [k.id]: { ...kDraft, useKeygate: e.target.checked },
+                                      }))
+                                    }
+                                    className="accent-amber-400"
+                                  />
+                                  Use Keygate master key
+                                </label>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => void saveKeyOverrides(provId, k.id)}
+                                className="px-2.5 py-1 rounded border border-cyan-500/50 text-cyan-200 hover:bg-cyan-500/15"
+                              >
+                                Save Key Overrides
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>

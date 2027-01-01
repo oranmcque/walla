@@ -13,6 +13,7 @@ import type {
   NewsWallLayoutMode,
   NewsWallSettings,
 } from '../src/types';
+import { applyAuthCredentials, loadGatewayConfig } from './gatewayConfig';
 import { readResponseTextCapped, safeFetch } from './urlSafety';
 
 export const NEWS_CONFIG_PATH = path.resolve(process.env.NEWS_CONFIG_PATH || './data/news_feeds.json');
@@ -24,6 +25,8 @@ interface StoredNewsFeed {
   enabled: boolean;
   priority: number;
   endpointUrl: string;
+  useKeygate?: boolean;
+  authHeader?: string;
   apiKey: string;
   query: string;
   category: string;
@@ -215,6 +218,8 @@ function normalizeFeed(raw: Partial<StoredNewsFeed>, idx: number): StoredNewsFee
         : type === 'thenewsapi'
         ? 'https://api.thenewsapi.com/v1/news/top'
         : '',
+    useKeygate: Boolean(raw.useKeygate),
+    authHeader: typeof raw.authHeader === 'string' ? raw.authHeader.trim().slice(0, 80) : '',
     apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '',
     query: typeof raw.query === 'string' ? raw.query.trim().slice(0, 180) : '',
     category: typeof raw.category === 'string' ? raw.category.trim().toLowerCase().slice(0, 40) : 'general',
@@ -286,14 +291,23 @@ function saveNewsConfig(cfg: StoredNewsConfig): void {
 
 function toPublicFeed(f: StoredNewsFeed): NewsFeedPublic {
   const effectiveKey = f.apiKey || getEnvKeyForType(f.type);
+  const defaultEndpointUrl =
+    f.type === 'newsapi_org'
+      ? 'https://newsapi.org/v2/top-headlines'
+      : f.type === 'thenewsapi'
+      ? 'https://api.thenewsapi.com/v1/news/top'
+      : '';
   return {
     id: f.id,
     name: f.name,
     type: f.type,
     enabled: f.enabled,
     priority: f.priority,
-    endpointUrl: f.endpointUrl,
-    maskedKey: effectiveKey ? maskSecret(effectiveKey) : f.type === 'rss' ? '(public RSS)' : '(no key)',
+    endpointUrl: f.endpointUrl || defaultEndpointUrl,
+    defaultEndpointUrl,
+    useKeygate: Boolean(f.useKeygate),
+    authHeader: f.authHeader || '',
+    maskedKey: effectiveKey ? maskSecret(effectiveKey) : f.useKeygate ? '(Keygate)' : f.type === 'rss' ? '(public RSS)' : '(no key)',
     hasKey: Boolean(effectiveKey),
     isEnvFallback: !f.apiKey && Boolean(getEnvKeyForType(f.type)),
     query: f.query,
@@ -402,6 +416,8 @@ export function updateNewsFeed(feedId: string, patch: Partial<StoredNewsFeed>): 
   // Invalidate cache if query/source/endpoint/limit/key changed
   const sourceChanged =
     updated.endpointUrl !== current.endpointUrl ||
+    updated.useKeygate !== current.useKeygate ||
+    updated.authHeader !== current.authHeader ||
     updated.query !== current.query ||
     updated.category !== current.category ||
     updated.country !== current.country ||
@@ -486,9 +502,17 @@ function classifyHttpStatus(status: number, bodyText: string): NewsFeedStatus {
 }
 
 async function fetchFromNewsApiOrg(feed: StoredNewsFeed, apiKey: string): Promise<NewsArticle[]> {
-  if (!apiKey) throw new Error('NewsAPI.org API key is missing.');
+  const gw = loadGatewayConfig();
   const useEverything = Boolean(feed.query.trim());
-  const url = new URL(useEverything ? 'https://newsapi.org/v2/everything' : 'https://newsapi.org/v2/top-headlines');
+  const defaultBase = useEverything
+    ? 'https://newsapi.org/v2/everything'
+    : 'https://newsapi.org/v2/top-headlines';
+  const configured = sanitizeHttpUrl(feed.endpointUrl || '');
+  const baseStr =
+    configured && !(useEverything && configured === 'https://newsapi.org/v2/top-headlines')
+      ? configured
+      : defaultBase;
+  const url = new URL(baseStr);
   if (useEverything) {
     url.searchParams.set('q', feed.query.trim());
     if (feed.language) url.searchParams.set('language', feed.language);
@@ -501,16 +525,26 @@ async function fetchFromNewsApiOrg(feed: StoredNewsFeed, apiKey: string): Promis
   }
   url.searchParams.set('pageSize', String(feed.limit));
 
+  const headers: Record<string, string> = {
+    'User-Agent': 'WallaWallaResearch/1.0',
+    Accept: 'application/json',
+  };
+  const { effectiveKey, allowPrivate } = applyAuthCredentials({
+    headers,
+    url,
+    apiKey,
+    authHeader: feed.authHeader,
+    useKeygate: feed.useKeygate,
+    defaultHeaderName: 'X-Api-Key',
+  });
+  if (!effectiveKey && !gw.enabled && !feed.useKeygate) {
+    throw new Error('NewsAPI.org API key is missing (or enable Use Keygate).');
+  }
+
   const { response } = await safeFetch(
     url.toString(),
-    {
-      headers: {
-        'X-Api-Key': apiKey,
-        'User-Agent': 'WallaWallaResearch/1.0',
-        Accept: 'application/json',
-      },
-    },
-    { timeoutMs: 12000 }
+    { headers },
+    { timeoutMs: 12000, allowPrivate: allowPrivate || Boolean(feed.useKeygate) }
   );
   const text = await readResponseTextCapped(response, 2 * 1024 * 1024);
   if (!response.ok) {
@@ -569,29 +603,45 @@ async function fetchFromNewsApiOrg(feed: StoredNewsFeed, apiKey: string): Promis
 }
 
 async function fetchFromTheNewsApi(feed: StoredNewsFeed, apiKey: string): Promise<NewsArticle[]> {
-  if (!apiKey) throw new Error('TheNewsAPI.com API token is missing.');
-  const baseUrl = feed.query.trim()
+  const gw = loadGatewayConfig();
+  const hasQuery = Boolean(feed.query.trim());
+  const defaultBase = hasQuery
     ? 'https://api.thenewsapi.com/v1/news/all'
     : 'https://api.thenewsapi.com/v1/news/top';
+  const configured = sanitizeHttpUrl(feed.endpointUrl || '');
+  const baseUrl =
+    configured && !(hasQuery && configured === 'https://api.thenewsapi.com/v1/news/top')
+      ? configured
+      : defaultBase;
   const url = new URL(baseUrl);
-  url.searchParams.set('api_token', apiKey);
   if (feed.language) url.searchParams.set('language', feed.language);
-  if (feed.country && !feed.query.trim()) url.searchParams.set('locale', feed.country);
-  if (feed.query.trim()) url.searchParams.set('search', feed.query.trim());
+  if (feed.country && !hasQuery) url.searchParams.set('locale', feed.country);
+  if (hasQuery) url.searchParams.set('search', feed.query.trim());
   if (feed.category && feed.category !== 'all' && feed.category !== 'investigation') {
     url.searchParams.set('categories', feed.category);
   }
   url.searchParams.set('limit', String(Math.min(feed.limit, 25)));
 
+  const headers: Record<string, string> = {
+    'User-Agent': 'WallaWallaResearch/1.0',
+    Accept: 'application/json',
+  };
+  const { effectiveKey, allowPrivate } = applyAuthCredentials({
+    headers,
+    url,
+    apiKey,
+    authHeader: feed.authHeader,
+    useKeygate: feed.useKeygate,
+    defaultQueryParam: 'api_token',
+  });
+  if (!effectiveKey && !gw.enabled && !feed.useKeygate) {
+    throw new Error('TheNewsAPI.com API token is missing (or enable Use Keygate).');
+  }
+
   const { response } = await safeFetch(
     url.toString(),
-    {
-      headers: {
-        'User-Agent': 'WallaWallaResearch/1.0',
-        Accept: 'application/json',
-      },
-    },
-    { timeoutMs: 12000 }
+    { headers },
+    { timeoutMs: 12000, allowPrivate: allowPrivate || Boolean(feed.useKeygate) }
   );
   const text = await readResponseTextCapped(response, 2 * 1024 * 1024);
   if (!response.ok) {
@@ -650,15 +700,22 @@ async function fetchFromTheNewsApi(feed: StoredNewsFeed, apiKey: string): Promis
 
 async function fetchFromRss(feed: StoredNewsFeed): Promise<NewsArticle[]> {
   if (!feed.endpointUrl) throw new Error('RSS feed URL is missing.');
+  const u = new URL(feed.endpointUrl);
+  const headers: Record<string, string> = {
+    'User-Agent': 'WallaWallaResearch/1.0 (+RSS Reader)',
+    Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+  };
+  const { allowPrivate } = applyAuthCredentials({
+    headers,
+    url: u,
+    apiKey: feed.apiKey,
+    authHeader: feed.authHeader,
+    useKeygate: feed.useKeygate,
+  });
   const { response } = await safeFetch(
-    feed.endpointUrl,
-    {
-      headers: {
-        'User-Agent': 'WallaWallaResearch/1.0 (+RSS Reader)',
-        Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
-      },
-    },
-    { timeoutMs: 12000 }
+    u.toString(),
+    { headers },
+    { timeoutMs: 12000, allowPrivate: allowPrivate || Boolean(feed.useKeygate) }
   );
   const xml = await readResponseTextCapped(response, 3 * 1024 * 1024);
   if (!response.ok) {
@@ -732,15 +789,21 @@ async function fetchFromRss(feed: StoredNewsFeed): Promise<NewsArticle[]> {
 
 async function fetchFromCustomJson(feed: StoredNewsFeed, apiKey: string): Promise<NewsArticle[]> {
   if (!feed.endpointUrl) throw new Error('Custom JSON endpoint URL is missing.');
+  const u = new URL(feed.endpointUrl);
   const headers: Record<string, string> = {
     'User-Agent': 'WallaWallaResearch/1.0',
     Accept: 'application/json',
   };
-  if (apiKey) {
-    headers.Authorization = `Bearer ${apiKey}`;
-    headers['X-Api-Key'] = apiKey;
-  }
-  const { response } = await safeFetch(feed.endpointUrl, { headers }, { timeoutMs: 12000, allowPrivate: true });
+  applyAuthCredentials({
+    headers,
+    url: u,
+    apiKey,
+    authHeader: feed.authHeader,
+    useKeygate: feed.useKeygate,
+    defaultHeaderName: 'Authorization',
+    defaultHeaderPrefix: 'Bearer ',
+  });
+  const { response } = await safeFetch(u.toString(), { headers }, { timeoutMs: 12000, allowPrivate: true });
   const text = await readResponseTextCapped(response, 3 * 1024 * 1024);
   if (!response.ok) {
     const err = new Error(`Custom JSON HTTP ${response.status}`);

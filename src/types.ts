@@ -96,6 +96,8 @@ export interface LlmApiKeyPublic {
   hasKey: boolean;
   model: string;
   baseUrl: string;
+  useKeygate?: boolean;
+  authHeader?: string;
   enabled: boolean;
   priority: number;
   cooldownOverrideSec: number | null;
@@ -419,6 +421,9 @@ export interface SearchApiKeyPublic {
   hasKey: boolean;
   enabled: boolean;
   priority: number;
+  baseUrl?: string;
+  useKeygate?: boolean;
+  authHeader?: string;
   cooldownOverrideSec: number | null;
   lastStatus?: 'ok' | 'rate_limited' | 'auth_error' | 'error';
   lastError?: string;
@@ -440,6 +445,9 @@ export interface SearchProviderConfigPublic {
   keyOptional?: boolean;
   enabled: boolean;
   baseUrl: string;
+  defaultBaseUrl: string;
+  useKeygate?: boolean;
+  authHeader?: string;
   keys: SearchApiKeyPublic[];
 }
 
@@ -505,6 +513,9 @@ export interface NewsFeedPublic {
   enabled: boolean;
   priority: number;
   endpointUrl: string;
+  defaultEndpointUrl?: string;
+  useKeygate?: boolean;
+  authHeader?: string;
   maskedKey: string;
   hasKey: boolean;
   isEnvFallback?: boolean;
@@ -715,6 +726,40 @@ export interface IntelDossierResult {
   updatedEntity?: WatchlistEntity;
 }
 
+export interface GatewayConfigPublic {
+  configPath: string;
+  enabled: boolean;
+  baseUrl: string;
+  hasApiKey: boolean;
+  maskedKey: string;
+  authHeader: string;
+  authPrefix: string;
+  queryParamKey: string;
+  allowPrivateHost: boolean;
+  envConfigured: boolean;
+  lastTestedAt: string | null;
+  lastTestOk: boolean | null;
+  lastTestStatus: number | null;
+  lastLatencyMs: number | null;
+  lastTestError?: string;
+}
+
+export interface IntelConnectorConfigPublic {
+  id: Exclude<IntelSourceName, 'manual'>;
+  label: string;
+  enabled: boolean;
+  endpointUrl: string;
+  defaultEndpointUrl: string;
+  secondaryUrl?: string;
+  defaultSecondaryUrl?: string;
+  hasApiKey: boolean;
+  maskedKey: string;
+  authHeader: string;
+  useKeygate: boolean;
+  requiresKey: boolean;
+  note: string;
+}
+
 export interface IntelConfigPublic {
   configPath: string;
   watchlistPath: string;
@@ -733,6 +778,6 @@ export interface IntelConfigPublic {
     maskedKey: string;
     envConfigured: boolean;
   };
+  connectors: IntelConnectorConfigPublic[];
   cacheEntries: number;
 }
-

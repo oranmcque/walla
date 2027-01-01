@@ -106,6 +106,8 @@ export function LlmFailoverSettings({
         label: string;
         model: string;
         baseUrl: string;
+        useKeygate: boolean;
+        authHeader: string;
         cooldownOverrideSec: string;
         maxRpm: string;
         dailyLimit: string;
@@ -121,6 +123,8 @@ export function LlmFailoverSettings({
   const [addKey, setAddKey] = useState('');
   const [addModel, setAddModel] = useState('');
   const [addBaseUrl, setAddBaseUrl] = useState('');
+  const [addUseKeygate, setAddUseKeygate] = useState(false);
+  const [addAuthHeader, setAddAuthHeader] = useState('');
   const [addCooldown, setAddCooldown] = useState('');
   const [addRpm, setAddRpm] = useState('');
   const [addDailyLimit, setAddDailyLimit] = useState('');
@@ -319,6 +323,8 @@ export function LlmFailoverSettings({
           label: k.label,
           model: k.model,
           baseUrl: k.baseUrl,
+          useKeygate: Boolean(k.useKeygate),
+          authHeader: k.authHeader || '',
           cooldownOverrideSec: k.cooldownOverrideSec === null ? '' : String(k.cooldownOverrideSec),
           maxRpm: k.maxRpm === null ? '' : String(k.maxRpm),
           dailyLimit: k.dailyLimit === null ? '' : String(k.dailyLimit),
@@ -359,6 +365,8 @@ export function LlmFailoverSettings({
         apiKey: addKey.trim(),
         model: addModel.trim() || undefined,
         baseUrl: addBaseUrl.trim() || undefined,
+        useKeygate: addUseKeygate,
+        authHeader: addAuthHeader.trim() || undefined,
         cooldownOverrideSec: addCooldown.trim() === '' ? null : Number(addCooldown),
         maxRpm: addRpm.trim() === '' ? null : Number(addRpm),
         dailyLimit: addDailyLimit.trim() === '' ? null : Number(addDailyLimit),
@@ -374,6 +382,8 @@ export function LlmFailoverSettings({
     setAddKey('');
     setAddModel('');
     setAddBaseUrl('');
+    setAddUseKeygate(false);
+    setAddAuthHeader('');
     setAddCooldown('');
     setAddRpm('');
     setAddDailyLimit('');
@@ -388,6 +398,8 @@ export function LlmFailoverSettings({
       label: draft.label.trim(),
       model: draft.model.trim(),
       baseUrl: draft.baseUrl.trim(),
+      useKeygate: draft.useKeygate,
+      authHeader: draft.authHeader.trim(),
       cooldownOverrideSec: draft.cooldownOverrideSec.trim() === '' ? null : Number(draft.cooldownOverrideSec),
       maxRpm: draft.maxRpm.trim() === '' ? null : Number(draft.maxRpm),
       dailyLimit: draft.dailyLimit.trim() === '' ? null : Number(draft.dailyLimit),
@@ -1025,7 +1037,9 @@ export function LlmFailoverSettings({
                     const nextProv = e.target.value as AiProviderId;
                     setAddProvider(nextProv);
                     setAddModel(config.providerMeta[nextProv].suggestedModels[0] || '');
-                    setAddBaseUrl(config.providerMeta[nextProv].defaultBaseUrl || '');
+                    setAddBaseUrl(
+                      nextProv === 'gemini' ? '' : config.providerMeta[nextProv].defaultBaseUrl || ''
+                    );
                   }}
                   className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 text-xs text-slate-100"
                 >
@@ -1046,13 +1060,15 @@ export function LlmFailoverSettings({
                 />
               </div>
               <div className="md:col-span-6">
-                <label className="block text-[11px] text-slate-400 mb-1">API Key</label>
+                <label className="block text-[11px] text-slate-400 mb-1">
+                  API Key {addUseKeygate ? '(optional — blank uses Keygate)' : ''}
+                </label>
                 <input
                   type="password"
                   autoComplete="off"
                   value={addKey}
                   onChange={(e) => setAddKey(e.target.value)}
-                  placeholder="Paste API key (optional for local Ollama)"
+                  placeholder={addUseKeygate ? 'Blank to use Keygate master key' : 'Paste API key (optional for Keygate / local Ollama)'}
                   className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100"
                 />
               </div>
@@ -1073,14 +1089,17 @@ export function LlmFailoverSettings({
               </div>
               <div className="md:col-span-5">
                 <label className="block text-[11px] text-slate-400 mb-1">
-                  Base URL {addProvider === 'gemini' ? '(native SDK)' : '(override optional)'}
+                  Base URL / Endpoint {addProvider === 'gemini' ? '(blank = native SDK, URL = OpenAI-compat/Keygate)' : '(custom / Keygate override)'}
                 </label>
                 <input
-                  disabled={addProvider === 'gemini'}
                   value={addBaseUrl}
                   onChange={(e) => setAddBaseUrl(e.target.value)}
-                  placeholder={config.providerMeta[addProvider].defaultBaseUrl || 'https://...'}
-                  className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100 disabled:opacity-40"
+                  placeholder={
+                    addProvider === 'gemini'
+                      ? 'http://62.171.135.244:7000 (leave blank for native SDK)'
+                      : config.providerMeta[addProvider].defaultBaseUrl || 'https://...'
+                  }
+                  className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100"
                 />
               </div>
               <div className="md:col-span-1">
@@ -1115,6 +1134,26 @@ export function LlmFailoverSettings({
                   placeholder="—"
                   className="w-full rounded border border-slate-700 bg-[#080A0D] px-2 py-1.5 text-xs font-mono-tabular text-slate-100"
                 />
+              </div>
+              <div className="md:col-span-6">
+                <label className="block text-[11px] text-slate-400 mb-1">Auth Header (optional)</label>
+                <input
+                  value={addAuthHeader}
+                  onChange={(e) => setAddAuthHeader(e.target.value)}
+                  placeholder="Authorization / x-api-key (blank = default)"
+                  className="w-full rounded border border-slate-700 bg-[#080A0D] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100"
+                />
+              </div>
+              <div className="md:col-span-6 flex items-end pb-1.5">
+                <label className="inline-flex items-center gap-2 text-xs text-amber-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={addUseKeygate}
+                    onChange={(e) => setAddUseKeygate(e.target.checked)}
+                    className="accent-amber-400"
+                  />
+                  Use Keygate master key (routes Gemini via OpenAI-compatible endpoint)
+                </label>
               </div>
             </div>
             <div className="flex justify-end gap-2">
@@ -1202,6 +1241,11 @@ export function LlmFailoverSettings({
                         <span className="font-mono-tabular text-[11px] text-slate-500">
                           {k.model}
                         </span>
+                        {k.useKeygate && (
+                          <span className="font-mono-tabular text-[10px] text-amber-300">
+                            · Keygate
+                          </span>
+                        )}
                         <span className={`font-mono-tabular text-[11px] ${st.cls}`}>
                           · {st.text}
                         </span>
@@ -1299,9 +1343,10 @@ export function LlmFailoverSettings({
                             />
                           </div>
                           <div className="md:col-span-3">
-                            <label className="block text-[10px] text-slate-500 mb-1">Base URL</label>
+                            <label className="block text-[10px] text-slate-500 mb-1">
+                              Base URL {k.provider === 'gemini' ? '(blank = SDK, URL = compat)' : ''}
+                            </label>
                             <input
-                              disabled={k.provider === 'gemini'}
                               value={draft.baseUrl}
                               onChange={(e) =>
                                 setKeyEdits((prev) => ({
@@ -1309,7 +1354,12 @@ export function LlmFailoverSettings({
                                   [k.id]: { ...draft, baseUrl: e.target.value },
                                 }))
                               }
-                              className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100 disabled:opacity-40"
+                              placeholder={
+                                k.provider === 'gemini'
+                                  ? 'http://62.171.135.244:7000'
+                                  : config.providerMeta[k.provider]?.defaultBaseUrl || 'https://...'
+                              }
+                              className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100"
                             />
                           </div>
                           <div className="md:col-span-3">
@@ -1331,7 +1381,7 @@ export function LlmFailoverSettings({
                         </div>
 
                         <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
-                          <div className="md:col-span-3">
+                          <div className="md:col-span-4">
                             <label className="block text-[10px] text-slate-500 mb-1">
                               Cooldown Override (sec, blank = global)
                             </label>
@@ -1349,7 +1399,7 @@ export function LlmFailoverSettings({
                               className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100"
                             />
                           </div>
-                          <div className="md:col-span-3">
+                          <div className="md:col-span-4">
                             <label className="block text-[10px] text-slate-500 mb-1">Max RPM Throttle</label>
                             <input
                               type="number"
@@ -1365,7 +1415,7 @@ export function LlmFailoverSettings({
                               className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100"
                             />
                           </div>
-                          <div className="md:col-span-3">
+                          <div className="md:col-span-4">
                             <label className="block text-[10px] text-slate-500 mb-1">Daily Request Soft Cap</label>
                             <input
                               type="number"
@@ -1380,6 +1430,38 @@ export function LlmFailoverSettings({
                               placeholder="Unlimited"
                               className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100"
                             />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                          <div className="md:col-span-4">
+                            <label className="block text-[10px] text-slate-500 mb-1">Auth Header Override</label>
+                            <input
+                              value={draft.authHeader}
+                              onChange={(e) =>
+                                setKeyEdits((prev) => ({
+                                  ...prev,
+                                  [k.id]: { ...draft, authHeader: e.target.value },
+                                }))
+                              }
+                              placeholder="Authorization / x-api-key"
+                              className="w-full rounded border border-slate-700 bg-[#0D1117] px-2.5 py-1.5 text-xs font-mono-tabular text-slate-100"
+                            />
+                          </div>
+                          <div className="md:col-span-5 pb-1.5">
+                            <label className="inline-flex items-center gap-2 text-xs text-amber-200 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={draft.useKeygate}
+                                onChange={(e) =>
+                                  setKeyEdits((prev) => ({
+                                    ...prev,
+                                    [k.id]: { ...draft, useKeygate: e.target.checked },
+                                  }))
+                                }
+                                className="accent-amber-400"
+                              />
+                              Use Keygate master key
+                            </label>
                           </div>
                           <div className="md:col-span-3 flex justify-end gap-2">
                             <button

@@ -45,7 +45,7 @@ const EMPTY_STATS = {
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('news');
-  const [settingsSubTab, setSettingsSubTab] = useState<'providers' | 'news' | 'intel' | undefined>(undefined);
+  const [settingsSubTab, setSettingsSubTab] = useState<'gateway' | 'providers' | 'news' | 'intel' | undefined>(undefined);
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot>({
     nodes: [],
     edges: [],

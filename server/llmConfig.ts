@@ -15,6 +15,7 @@ import type {
   LlmSwitchEvent,
   RoutingStrategy,
 } from '../src/types';
+import { getEffectiveGatewayKey, loadGatewayConfig } from './gatewayConfig';
 
 export const LLM_CONFIG_PATH = path.resolve(process.env.LLM_CONFIG_PATH || './data/llm_failover.json');
 
@@ -93,6 +94,8 @@ export interface StoredLlmKey {
   apiKey: string;
   model: string;
   baseUrl: string;
+  useKeygate?: boolean;
+  authHeader?: string;
   enabled: boolean;
   priority: number;
   cooldownOverrideSec: number | null;
@@ -327,6 +330,8 @@ export function loadLlmConfig(): StoredLlmConfig {
               apiKey: String(k.apiKey || ''),
               model: String(k.model || LLM_PROVIDER_META[k.provider].defaultModel).trim(),
               baseUrl: normalizeUrl(k.baseUrl) || (k.provider === 'gemini' ? '' : LLM_PROVIDER_META[k.provider].defaultBaseUrl),
+              useKeygate: Boolean(k.useKeygate),
+              authHeader: typeof k.authHeader === 'string' ? k.authHeader.trim().slice(0, 80) : '',
               enabled: typeof k.enabled === 'boolean' ? k.enabled : true,
               priority: Number.isFinite(Number(k.priority)) ? Number(k.priority) : idx,
               cooldownOverrideSec:
@@ -452,6 +457,8 @@ function toPublicKey(k: StoredLlmKey, idx: number): LlmApiKeyPublic {
     hasKey: Boolean(k.apiKey.trim()),
     model: k.model,
     baseUrl: k.baseUrl,
+    useKeygate: Boolean(k.useKeygate),
+    authHeader: k.authHeader || '',
     enabled: k.enabled,
     priority: idx,
     cooldownOverrideSec: k.cooldownOverrideSec,
@@ -498,7 +505,16 @@ export function getPublicLlmConfig(): LlmConfigPublic {
 export function getLiveLlmStatus(): LlmLiveStatus {
   const cfg = loadLlmConfig();
   const all = getAllRuntimeKeys(cfg);
-  const enabled = all.filter((k) => k.enabled && (k.provider === 'gemini' || k.apiKey.trim() || k.baseUrl.trim()));
+  const gw = loadGatewayConfig();
+  const hasGwKey = Boolean(getEffectiveGatewayKey(gw));
+  const enabled = all.filter(
+    (k) =>
+      k.enabled &&
+      (k.provider === 'gemini' ||
+        k.apiKey.trim() ||
+        k.baseUrl.trim() ||
+        (k.useKeygate && (gw.enabled || hasGwKey)))
+  );
   const healthy = enabled.filter((k) => {
     const st = getEffectiveStatus(k);
     return st !== 'cooldown' && st !== 'disabled' && st !== 'auth_error' && st !== 'quota_cap';
@@ -664,7 +680,15 @@ export function pickCandidateKeys(options: {
   sessionId?: string;
 }): { candidates: StoredLlmKey[]; failover: LlmFailoverSettings; tuning: LlmGenerationParams } {
   const cfg = loadLlmConfig();
-  const all = getAllRuntimeKeys(cfg).filter((k) => k.enabled && k.apiKey.trim().length > 0);
+  const gw = loadGatewayConfig();
+  const hasGwKey = Boolean(getEffectiveGatewayKey(gw));
+  const all = getAllRuntimeKeys(cfg).filter(
+    (k) =>
+      k.enabled &&
+      (k.apiKey.trim().length > 0 ||
+        Boolean(k.useKeygate && (gw.enabled || hasGwKey)) ||
+        Boolean(gw.enabled && hasGwKey))
+  );
   const now = Date.now();
 
   const isHealthy = (k: StoredLlmKey) => {
@@ -815,16 +839,19 @@ export function addLlmKey(input: {
   apiKey: string;
   model?: string;
   baseUrl?: string;
+  useKeygate?: boolean;
+  authHeader?: string;
   cooldownOverrideSec?: number | null;
   maxRpm?: number | null;
   dailyLimit?: number | null;
 }): LlmConfigPublic {
   const cfg = loadLlmConfig();
   const apiKey = String(input.apiKey ?? '').trim();
-  if (!apiKey) throw new Error('API key is required.');
+  const useKeygate = Boolean(input.useKeygate);
+  if (!apiKey && !useKeygate) throw new Error('API key is required (or enable Use Keygate).');
   const meta = LLM_PROVIDER_META[input.provider];
   const baseUrl = normalizeUrl(input.baseUrl) || (input.provider === 'gemini' ? '' : meta.defaultBaseUrl);
-  if (input.provider === 'custom' && !baseUrl) {
+  if (input.provider === 'custom' && !baseUrl && !useKeygate) {
     throw new Error('A valid http:// or https:// Base URL is required for Custom endpoints.');
   }
   cfg.keys.push({
@@ -834,6 +861,8 @@ export function addLlmKey(input: {
     apiKey,
     model: String(input.model ?? '').trim() || meta.defaultModel,
     baseUrl,
+    useKeygate,
+    authHeader: typeof input.authHeader === 'string' ? input.authHeader.trim().slice(0, 80) : '',
     enabled: true,
     priority: cfg.keys.length,
     cooldownOverrideSec:
@@ -864,6 +893,8 @@ export function updateLlmKey(
     apiKey: string;
     model: string;
     baseUrl: string;
+    useKeygate: boolean;
+    authHeader: string;
     enabled: boolean;
     cooldownOverrideSec: number | null;
     maxRpm: number | null;
@@ -883,8 +914,10 @@ export function updateLlmKey(
   if (typeof patch.model === 'string') target.model = patch.model.trim();
   if (typeof patch.baseUrl === 'string') {
     const u = normalizeUrl(patch.baseUrl);
-    if (u || target.provider === 'gemini') target.baseUrl = u;
+    if (u || target.provider === 'gemini' || target.useKeygate || patch.useKeygate) target.baseUrl = u;
   }
+  if (typeof patch.useKeygate === 'boolean') target.useKeygate = patch.useKeygate;
+  if (typeof patch.authHeader === 'string') target.authHeader = patch.authHeader.trim().slice(0, 80);
   if (typeof patch.enabled === 'boolean') target.enabled = patch.enabled;
   if (patch.cooldownOverrideSec !== undefined) {
     target.cooldownOverrideSec =
