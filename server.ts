@@ -104,6 +104,14 @@ import {
   updateNewsWallSettings,
 } from './server/newsRouter';
 import {
+  getLiveFlights,
+  getOpenSkyAircraftFlights,
+  getOpenSkyTrack,
+  getPublicOpenSkyConfig,
+  testOpenSkyConnections,
+  updateOpenSkyConfig,
+} from './server/opensky';
+import {
   buildEntityDossier,
   generateFollowTheMoneyBrief,
   getSecFilings,
@@ -1120,6 +1128,106 @@ app.get('/api/flights', (_req: Request, res: Response) => {
   const flights = getAllFlights();
   const correlations = computeFlightCorrelations(flights, getAllNodes());
   res.json({ flights, correlations });
+});
+
+app.get('/api/flights/opensky/config', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(getPublicOpenSkyConfig());
+});
+
+app.patch('/api/flights/opensky/config', (req: Request, res: Response) => {
+  try {
+    const b = req.body ?? {};
+    const updated = updateOpenSkyConfig({
+      enabled: typeof b.enabled === 'boolean' ? b.enabled : undefined,
+      baseUrl: typeof b.baseUrl === 'string' ? b.baseUrl : undefined,
+      tokenUrl: typeof b.tokenUrl === 'string' ? b.tokenUrl : undefined,
+      fallbackBaseUrl: typeof b.fallbackBaseUrl === 'string' ? b.fallbackBaseUrl : undefined,
+      useFallback: typeof b.useFallback === 'boolean' ? b.useFallback : undefined,
+      authMode:
+        b.authMode === 'anonymous' || b.authMode === 'basic' || b.authMode === 'oauth2'
+          ? b.authMode
+          : undefined,
+      username: typeof b.username === 'string' ? b.username : undefined,
+      password: b.password === null ? null : typeof b.password === 'string' ? b.password : undefined,
+      clientId: typeof b.clientId === 'string' ? b.clientId : undefined,
+      clientSecret:
+        b.clientSecret === null ? null : typeof b.clientSecret === 'string' ? b.clientSecret : undefined,
+      useKeygate: typeof b.useKeygate === 'boolean' ? b.useKeygate : undefined,
+      authHeader: typeof b.authHeader === 'string' ? b.authHeader : undefined,
+      pollIntervalSec: b.pollIntervalSec !== undefined ? Number(b.pollIntervalSec) : undefined,
+      maxAircraft: b.maxAircraft !== undefined ? Number(b.maxAircraft) : undefined,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(updated);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid OpenSky config.' });
+  }
+});
+
+app.post('/api/flights/opensky/test', async (_req: Request, res: Response) => {
+  try {
+    const result = await testOpenSkyConnections();
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Connection test failed.' });
+  }
+});
+
+app.get('/api/flights/opensky', async (req: Request, res: Response) => {
+  try {
+    const q = req.query;
+    const region = typeof q.region === 'string' ? q.region : 'global';
+    const sourceRaw = typeof q.source === 'string' ? q.source : 'auto';
+    const source: 'auto' | 'opensky' | 'adsb_lol' =
+      sourceRaw === 'opensky' || sourceRaw === 'adsb_lol' ? sourceRaw : 'auto';
+    const lamin = q.lamin !== undefined ? Number(q.lamin) : NaN;
+    const lomin = q.lomin !== undefined ? Number(q.lomin) : NaN;
+    const lamax = q.lamax !== undefined ? Number(q.lamax) : NaN;
+    const lomax = q.lomax !== undefined ? Number(q.lomax) : NaN;
+    const force = q.force === '1' || q.force === 'true';
+
+    const data = await getLiveFlights({
+      region,
+      source,
+      lamin: Number.isFinite(lamin) ? lamin : undefined,
+      lomin: Number.isFinite(lomin) ? lomin : undefined,
+      lamax: Number.isFinite(lamax) ? lamax : undefined,
+      lomax: Number.isFinite(lomax) ? lomax : undefined,
+      force,
+    });
+    res.json(data);
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'Live flight feed unavailable.' });
+  }
+});
+
+app.get('/api/flights/opensky/aircraft', async (req: Request, res: Response) => {
+  try {
+    const icao24 = String(req.query.icao24 ?? '').trim();
+    const begin = req.query.begin !== undefined ? Number(req.query.begin) : undefined;
+    const end = req.query.end !== undefined ? Number(req.query.end) : undefined;
+    const hours = req.query.hours !== undefined ? Number(req.query.hours) : undefined;
+    const data = await getOpenSkyAircraftFlights({ icao24, begin, end, hours });
+    res.json(data);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Could not fetch historical flights.';
+    const status = /401|403|authenticated|credentials/i.test(msg) ? 401 : 502;
+    res.status(status).json({ error: msg, authRequired: status === 401 });
+  }
+});
+
+app.get('/api/flights/opensky/track', async (req: Request, res: Response) => {
+  try {
+    const icao24 = String(req.query.icao24 ?? '').trim();
+    const time = req.query.time !== undefined ? Number(req.query.time) : 0;
+    const data = await getOpenSkyTrack({ icao24, time });
+    res.json(data);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Could not fetch aircraft track.';
+    const status = /401|403|authenticated|credentials/i.test(msg) ? 401 : 502;
+    res.status(status).json({ error: msg, authRequired: status === 401 });
+  }
 });
 
 app.post('/api/flights', (req: Request, res: Response) => {

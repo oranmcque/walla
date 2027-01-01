@@ -781,3 +781,113 @@ export interface IntelConfigPublic {
   connectors: IntelConnectorConfigPublic[];
   cacheEntries: number;
 }
+
+// ============================================================
+// OPENSKY NETWORK & LIVE ADS-B FLIGHT RADAR
+// ============================================================
+
+export type OpenSkyAuthMode = 'anonymous' | 'basic' | 'oauth2';
+export type OpenSkyRegionId =
+  | 'global'
+  | 'north_america'
+  | 'europe'
+  | 'socal'
+  | 'northeast'
+  | 'pnw'
+  | 'pacific';
+
+export interface LiveAircraft {
+  hex: string;
+  callsign: string;
+  originCountry?: string;
+  registration?: string;
+  aircraftType?: string;
+  lat: number;
+  lon: number;
+  altFt: number | null;
+  onGround: boolean;
+  speedKts: number;
+  heading: number;
+  verticalRateFpm: number | null;
+  squawk?: string;
+  category?: string;
+  emergency?: string;
+  lastContact: number;
+  source: 'opensky' | 'adsb_lol';
+}
+
+export interface OpenSkyLiveResponse {
+  time: number;
+  count: number;
+  totalSeen: number;
+  source: 'opensky' | 'adsb_lol';
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+  region: OpenSkyRegionId;
+  cached: boolean;
+  pollIntervalSec: number;
+  aircraft: LiveAircraft[];
+}
+
+export interface HistoricalAircraftLeg {
+  icao24: string;
+  callsign: string;
+  firstSeen: number;
+  lastSeen: number;
+  estDepartureAirport: string | null;
+  estArrivalAirport: string | null;
+  estDepartureAirportHorizDistance: number | null;
+  estArrivalAirportHorizDistance: number | null;
+}
+
+export interface AircraftTrackWaypoint {
+  time: number;
+  lat: number;
+  lon: number;
+  altFt: number | null;
+  heading: number | null;
+  onGround: boolean;
+}
+
+export interface AircraftTrackResponse {
+  icao24: string;
+  callsign: string;
+  startTime: number;
+  endTime: number;
+  path: AircraftTrackWaypoint[];
+  source: 'opensky';
+  cached: boolean;
+}
+
+export interface OpenSkyConfigPublic {
+  configPath: string;
+  enabled: boolean;
+  baseUrl: string;
+  defaultBaseUrl: string;
+  tokenUrl: string;
+  defaultTokenUrl: string;
+  fallbackBaseUrl: string;
+  defaultFallbackBaseUrl: string;
+  useFallback: boolean;
+  authMode: OpenSkyAuthMode;
+  username: string;
+  hasPassword: boolean;
+  maskedPassword: string;
+  clientId: string;
+  hasClientSecret: boolean;
+  maskedClientSecret: string;
+  useKeygate: boolean;
+  authHeader: string;
+  pollIntervalSec: number;
+  maxAircraft: number;
+  envConfigured: boolean;
+  effectiveAuthMode: OpenSkyAuthMode;
+  lastTestedAt: string | null;
+  lastOpenSkyOk: boolean | null;
+  lastOpenSkyStatus: number | null;
+  lastOpenSkyError?: string;
+  lastFallbackOk: boolean | null;
+  lastFallbackStatus: number | null;
+  lastLatencyMs: number | null;
+}
+

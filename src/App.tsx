@@ -45,7 +45,7 @@ const EMPTY_STATS = {
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('news');
-  const [settingsSubTab, setSettingsSubTab] = useState<'gateway' | 'providers' | 'news' | 'intel' | undefined>(undefined);
+  const [settingsSubTab, setSettingsSubTab] = useState<'gateway' | 'aviation' | 'providers' | 'news' | 'intel' | undefined>(undefined);
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot>({
     nodes: [],
     edges: [],
@@ -592,6 +592,10 @@ export default function App() {
             onRefreshFlights={loadSnapshot}
             onJumpToNode={jumpToNode}
             onRunAiCorrelate={() => handleRunAgent('flight_correlator')}
+            onOpenAviationSettings={() => {
+              setSettingsSubTab('aviation');
+              setTab('settings');
+            }}
             busyAgent={busyAgent}
           />
         ) : tab === 'vault' ? (
